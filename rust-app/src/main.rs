@@ -266,27 +266,6 @@ mod tests {
     }
 
     #[test]
-    fn blur_pct_to_dwm_extra_radius_compensates_base_sigma() {
-        let base = win32::glass::DWM_HOST_BACKDROP_BASE_SIGMA;
-        assert!((win32::glass::blur_pct_to_dwm_extra_radius(0) - 0.0).abs() < 0.001);
-        assert!((win32::glass::blur_pct_to_dwm_extra_radius(10) - 0.0).abs() < 0.001);
-        assert!((win32::glass::blur_pct_to_dwm_extra_radius(30) - 0.0).abs() < 0.001);
-
-        let mut prev = 0.0f32;
-        for pct in 0u8..=100u8 {
-            let extra = win32::glass::blur_pct_to_dwm_extra_radius(pct);
-            assert!(extra >= prev - 0.0001);
-            prev = extra;
-        }
-        for pct in [60u8, 80u8, 100u8] {
-            let extra = win32::glass::blur_pct_to_dwm_extra_radius(pct);
-            let target = win32::glass::blur_pct_to_radius(pct);
-            let combined = (base * base + extra * extra).sqrt();
-            assert!((combined - target).abs() < 0.01);
-        }
-    }
-
-    #[test]
     fn compute_folder_detail_height_handles_single_multi_and_max() {
         let single_view = compute_folder_detail_height("Short", false, DETAIL_MAX_HEIGHT);
         let single_edit = compute_folder_detail_height("Short", true, DETAIL_MAX_HEIGHT);
@@ -449,21 +428,6 @@ mod tests {
     fn gaussian_blur_effect_factory_builds_and_updates_radius() {
         win32::glass::verify_gaussian_blur_brush_runtime()
             .expect("D2D1GaussianBlur CompositionEffectBrush must build and update Blur.BlurAmount");
-    }
-
-    #[test]
-    fn capture_desktop_wallpaper_bgra_returns_opaque_pixels() {
-        let snap = win32::glass::capture_desktop_wallpaper_bgra()
-            .expect("Progman wallpaper snapshot must succeed");
-        assert!(snap.width > 0 && snap.height > 0);
-        assert_eq!(
-            snap.pixels.len(),
-            (snap.width as usize) * (snap.height as usize) * 4
-        );
-        let step = (snap.pixels.len() / 4 / 16).max(1) * 4;
-        for idx in (3..snap.pixels.len()).step_by(step) {
-            assert_eq!(snap.pixels[idx], 0xFF);
-        }
     }
 
     #[test]

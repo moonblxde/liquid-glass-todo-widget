@@ -452,20 +452,12 @@ pub fn menu_item_selected_alpha(alpha: f32) -> impl Fn(&Theme, button::Status) -
     }
 }
 
-pub fn glass_tooltip(darkness: u8) -> impl Fn(&Theme) -> container::Style {
-    move |_theme: &Theme| {
-        let alpha = ((darkness as f32 / 100.0) * 0.94).max(0.76);
-        container::Style {
-            background: Some(Background::Color(Color::from_rgba(0.05, 0.05, 0.06, alpha))),
-            text_color: Some(TEXT_PRIMARY),
-            border: Border {
-                color: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
-                width: 1.0,
-                radius: 6.0.into(),
-            },
-            ..Default::default()
-        }
-    }
+pub fn glass_tooltip_colors(darkness: u8, alpha: f32) -> (Color, Color) {
+    let a = alpha.clamp(0.0, 1.0);
+    let bg_base = ((darkness as f32 / 100.0) * 0.94).max(0.76);
+    let bg_color = Color::from_rgba(0.05, 0.05, 0.06, bg_base * a);
+    let border_color = Color::from_rgba(1.0, 1.0, 1.0, 0.18 * a);
+    (bg_color, border_color)
 }
 
 pub fn glass_text_input_alpha(alpha: f32) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
@@ -616,6 +608,50 @@ pub fn update_secondary_pill_alpha(alpha: f32) -> impl Fn(&Theme, button::Status
                 color: Color::from_rgba(1.0, 1.0, 1.0, border_a * a),
                 width: 1.0,
                 radius: 11.0.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+pub fn info_badge_circle_alpha(hovered: bool, alpha: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| {
+        let a = alpha.clamp(0.0, 1.0);
+        let (bg_a, border_a) = if hovered { (0.16, 0.44) } else { (0.06, 0.24) };
+        container::Style {
+            background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, bg_a * a))),
+            border: Border {
+                color: Color::from_rgba(1.0, 1.0, 1.0, border_a * a),
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+pub fn hotkey_field_button_alpha(
+    recording: bool,
+    alpha: f32,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let a = alpha.clamp(0.0, 1.0);
+        let (bg_a, border_a) = if recording {
+            (0.18, 0.56)
+        } else {
+            match status {
+                button::Status::Hovered => (0.14, 0.34),
+                button::Status::Pressed => (0.18, 0.40),
+                _ => (0.07, 0.18),
+            }
+        };
+        button::Style {
+            background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, bg_a * a))),
+            text_color: color_with_alpha(TEXT_PRIMARY, a),
+            border: Border {
+                color: Color::from_rgba(1.0, 1.0, 1.0, border_a * a),
+                width: 1.0,
+                radius: 6.0.into(),
             },
             ..Default::default()
         }

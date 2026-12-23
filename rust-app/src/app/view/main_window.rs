@@ -1,7 +1,7 @@
 use iced::mouse;
 use iced::widget::{
     button, column, container, image as iced_image, mouse_area, row, scrollable, space, stack,
-    text, text_editor, text_input, tooltip, Id as WidgetId,
+    text, text_editor, text_input, Id as WidgetId,
 };
 use iced::window;
 use iced::{Alignment, Color, Element, Length, Padding};
@@ -67,7 +67,7 @@ impl App {
         }
 
         let progress_content: Element<'_, Message> = if total > 0 {
-            let ratio_milli = ((completed as f32 / total as f32) * 1000.0).round() as u16;
+            let ratio_milli = (self.progress_anim.clamp(0.0, 1.0) * 1000.0).round() as u16;
             let bar_inner: Element<'_, Message> = if ratio_milli == 0 {
                 space().width(Length::Fill).height(6).into()
             } else if ratio_milli >= 1000 {
@@ -101,12 +101,12 @@ impl App {
                     container(
                         text(format!("{}/{}", completed, total))
                             .size(12)
-                            .line_height(text::LineHeight::Absolute(iced::Pixels(16.0)))
+                            .line_height(text::LineHeight::Absolute(iced::Pixels(14.0)))
                             .font(NUNITO_BOLD)
                             .color(styles::TEXT_PRIMARY),
                     )
                     .width(Length::Fill)
-                    .height(16)
+                    .height(14)
                     .align_x(iced::Alignment::Center)
                     .align_y(iced::Alignment::Center),
                     track,
@@ -115,11 +115,11 @@ impl App {
                 .width(Length::Fill),
             )
             .width(Length::Fill)
-            .height(28)
+            .height(24)
             .align_y(iced::Alignment::Center)
             .into()
         } else {
-            space().width(Length::Fill).height(28).into()
+            space().width(Length::Fill).height(24).into()
         };
 
         let left_drag = mouse_area(
@@ -172,25 +172,31 @@ impl App {
         } else {
             styles::icon_button_disabled
         });
-        let clear_btn: Element<'_, Message> = if has_completed {
-            let hoverable = mouse_area(clear_btn_base.on_press(Message::ClearCompleted))
+        let tip_a = ease_out_cubic(self.clear_tooltip_anim);
+        let clear_base: Element<'_, Message> = if has_completed {
+            mouse_area(clear_btn_base.on_press(Message::ClearCompleted))
                 .on_enter(Message::ClearBtnHover(true))
-                .on_exit(Message::ClearBtnHover(false));
-            tooltip::Tooltip::new(
-                hoverable,
+                .on_exit(Message::ClearBtnHover(false))
+                .into()
+        } else {
+            clear_btn_base.into()
+        };
+        let clear_btn: Element<'_, Message> = if has_completed || tip_a > 0.001 {
+            AnimatedTooltip::new(
+                clear_base,
                 text("Очистить выполненные")
                     .size(12)
                     .font(NUNITO_SEMIBOLD)
-                    .color(styles::TEXT_PRIMARY),
-                tooltip::Position::Bottom,
+                    .color(styles::color_with_alpha(styles::TEXT_PRIMARY, tip_a)),
+                tip_a,
+                self.settings.darkness,
             )
-            .gap(4)
-            .padding(6)
-            .delay(std::time::Duration::from_millis(1500))
-            .style(styles::glass_tooltip(self.settings.darkness))
+            .gap(4.0)
+            .padding(6.0)
+            .max_width(200.0)
             .into()
         } else {
-            clear_btn_base.into()
+            clear_base
         };
 
         let add_btn = button(
@@ -368,7 +374,7 @@ impl App {
         let folder_selected = self.input_target_folder_id.is_some();
 
         let max_chip_w = (self.bounds.width - 28.0).max(100.0);
-        let max_chip_text_w = (max_chip_w - 48.0).max(40.0);
+        let max_chip_text_w = (max_chip_w - 32.0).max(40.0);
         let chip_row = row![
             iced_image(icon_folder(folder_selected))
                 .width(13)
@@ -393,12 +399,6 @@ impl App {
                 shrink: true,
             })
             .max_width(max_chip_text_w),
-            text("▾")
-                .size(11)
-                .color(Color {
-                    a: styles::TEXT_MUTED.a * alpha,
-                    ..styles::TEXT_MUTED
-                }),
         ]
         .spacing(6)
         .align_y(Alignment::Center)

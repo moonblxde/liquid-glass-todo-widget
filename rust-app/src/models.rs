@@ -41,6 +41,304 @@ impl Default for WindowBounds {
 pub(crate) fn default_darkness() -> u8 { 80 }
 pub(crate) fn default_blur() -> u8 { 100 }
 
+pub(crate) const HOTKEY_MOD_ALT: u32 = 0x0001;
+pub(crate) const HOTKEY_MOD_CONTROL: u32 = 0x0002;
+pub(crate) const HOTKEY_MOD_SHIFT: u32 = 0x0004;
+pub(crate) const HOTKEY_MOD_WIN: u32 = 0x0008;
+pub(crate) const VK_OEM_3_CODE: u32 = 0xC0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum HotkeyAction {
+    QuickAdd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HotkeyBinding {
+    pub(crate) modifiers: u32,
+    pub(crate) vk: u32,
+}
+
+impl HotkeyBinding {
+    pub(crate) fn default_quick_add() -> Self {
+        Self {
+            modifiers: HOTKEY_MOD_ALT,
+            vk: VK_OEM_3_CODE,
+        }
+    }
+
+    pub(crate) fn display_label(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.modifiers & HOTKEY_MOD_CONTROL != 0 {
+            parts.push(String::from("Ctrl"));
+        }
+        if self.modifiers & HOTKEY_MOD_ALT != 0 {
+            parts.push(String::from("Alt"));
+        }
+        if self.modifiers & HOTKEY_MOD_SHIFT != 0 {
+            parts.push(String::from("Shift"));
+        }
+        if self.modifiers & HOTKEY_MOD_WIN != 0 {
+            parts.push(String::from("Win"));
+        }
+        parts.push(vk_to_display_name(self.vk));
+        parts.join(" + ")
+    }
+
+    pub(crate) fn from_iced_key(
+        key: &iced::keyboard::Key,
+        physical_key: &iced::keyboard::key::Physical,
+        modifiers: iced::keyboard::Modifiers,
+    ) -> Option<Self> {
+        use iced::keyboard::key::Named;
+        use iced::keyboard::Key;
+
+        if matches!(
+            key.as_ref(),
+            Key::Named(
+                Named::Alt
+                    | Named::AltGraph
+                    | Named::Control
+                    | Named::Shift
+                    | Named::Super
+            )
+        ) {
+            return None;
+        }
+
+        let vk = physical_key_to_vk(physical_key).or_else(|| named_or_char_key_to_vk(key))?;
+        let mut mods = 0u32;
+        if modifiers.control() {
+            mods |= HOTKEY_MOD_CONTROL;
+        }
+        if modifiers.alt() {
+            mods |= HOTKEY_MOD_ALT;
+        }
+        if modifiers.shift() {
+            mods |= HOTKEY_MOD_SHIFT;
+        }
+        if modifiers.logo() {
+            mods |= HOTKEY_MOD_WIN;
+        }
+        Some(Self { modifiers: mods, vk })
+    }
+}
+
+fn physical_key_to_vk(physical: &iced::keyboard::key::Physical) -> Option<u32> {
+    use iced::keyboard::key::{Code, Physical};
+    let Physical::Code(code) = physical else {
+        return None;
+    };
+    let vk = match code {
+        Code::KeyA => 0x41,
+        Code::KeyB => 0x42,
+        Code::KeyC => 0x43,
+        Code::KeyD => 0x44,
+        Code::KeyE => 0x45,
+        Code::KeyF => 0x46,
+        Code::KeyG => 0x47,
+        Code::KeyH => 0x48,
+        Code::KeyI => 0x49,
+        Code::KeyJ => 0x4A,
+        Code::KeyK => 0x4B,
+        Code::KeyL => 0x4C,
+        Code::KeyM => 0x4D,
+        Code::KeyN => 0x4E,
+        Code::KeyO => 0x4F,
+        Code::KeyP => 0x50,
+        Code::KeyQ => 0x51,
+        Code::KeyR => 0x52,
+        Code::KeyS => 0x53,
+        Code::KeyT => 0x54,
+        Code::KeyU => 0x55,
+        Code::KeyV => 0x56,
+        Code::KeyW => 0x57,
+        Code::KeyX => 0x58,
+        Code::KeyY => 0x59,
+        Code::KeyZ => 0x5A,
+        Code::Digit0 => 0x30,
+        Code::Digit1 => 0x31,
+        Code::Digit2 => 0x32,
+        Code::Digit3 => 0x33,
+        Code::Digit4 => 0x34,
+        Code::Digit5 => 0x35,
+        Code::Digit6 => 0x36,
+        Code::Digit7 => 0x37,
+        Code::Digit8 => 0x38,
+        Code::Digit9 => 0x39,
+        Code::F1 => 0x70,
+        Code::F2 => 0x71,
+        Code::F3 => 0x72,
+        Code::F4 => 0x73,
+        Code::F5 => 0x74,
+        Code::F6 => 0x75,
+        Code::F7 => 0x76,
+        Code::F8 => 0x77,
+        Code::F9 => 0x78,
+        Code::F10 => 0x79,
+        Code::F11 => 0x7A,
+        Code::F12 => 0x7B,
+        Code::F13 => 0x7C,
+        Code::F14 => 0x7D,
+        Code::F15 => 0x7E,
+        Code::F16 => 0x7F,
+        Code::F17 => 0x80,
+        Code::F18 => 0x81,
+        Code::F19 => 0x82,
+        Code::F20 => 0x83,
+        Code::F21 => 0x84,
+        Code::F22 => 0x85,
+        Code::F23 => 0x86,
+        Code::F24 => 0x87,
+        Code::Backquote => VK_OEM_3_CODE,
+        Code::Minus => 0xBD,
+        Code::Equal => 0xBB,
+        Code::BracketLeft => 0xDB,
+        Code::BracketRight => 0xDD,
+        Code::Backslash => 0xDC,
+        Code::Semicolon => 0xBA,
+        Code::Quote => 0xDE,
+        Code::Comma => 0xBC,
+        Code::Period => 0xBE,
+        Code::Slash => 0xBF,
+        Code::Space => 0x20,
+        Code::Tab => 0x09,
+        Code::Enter => 0x0D,
+        Code::Backspace => 0x08,
+        Code::Delete => 0x2E,
+        Code::Insert => 0x2D,
+        Code::Home => 0x24,
+        Code::End => 0x23,
+        Code::PageUp => 0x21,
+        Code::PageDown => 0x22,
+        Code::ArrowLeft => 0x25,
+        Code::ArrowUp => 0x26,
+        Code::ArrowRight => 0x27,
+        Code::ArrowDown => 0x28,
+        Code::Pause => 0x13,
+        Code::ScrollLock => 0x91,
+        Code::Numpad0 => 0x60,
+        Code::Numpad1 => 0x61,
+        Code::Numpad2 => 0x62,
+        Code::Numpad3 => 0x63,
+        Code::Numpad4 => 0x64,
+        Code::Numpad5 => 0x65,
+        Code::Numpad6 => 0x66,
+        Code::Numpad7 => 0x67,
+        Code::Numpad8 => 0x68,
+        Code::Numpad9 => 0x69,
+        Code::NumpadMultiply => 0x6A,
+        Code::NumpadAdd => 0x6B,
+        Code::NumpadSubtract => 0x6D,
+        Code::NumpadDecimal => 0x6E,
+        Code::NumpadDivide => 0x6F,
+        _ => return None,
+    };
+    Some(vk)
+}
+
+fn named_or_char_key_to_vk(key: &iced::keyboard::Key) -> Option<u32> {
+    use iced::keyboard::key::Named;
+    use iced::keyboard::Key;
+    match key.as_ref() {
+        Key::Named(Named::Space) => Some(0x20),
+        Key::Named(Named::Tab) => Some(0x09),
+        Key::Named(Named::Enter) => Some(0x0D),
+        Key::Named(Named::Backspace) => Some(0x08),
+        Key::Named(Named::Delete) => Some(0x2E),
+        Key::Named(Named::Insert) => Some(0x2D),
+        Key::Named(Named::Home) => Some(0x24),
+        Key::Named(Named::End) => Some(0x23),
+        Key::Named(Named::PageUp) => Some(0x21),
+        Key::Named(Named::PageDown) => Some(0x22),
+        Key::Named(Named::ArrowLeft) => Some(0x25),
+        Key::Named(Named::ArrowUp) => Some(0x26),
+        Key::Named(Named::ArrowRight) => Some(0x27),
+        Key::Named(Named::ArrowDown) => Some(0x28),
+        Key::Named(Named::F1) => Some(0x70),
+        Key::Named(Named::F2) => Some(0x71),
+        Key::Named(Named::F3) => Some(0x72),
+        Key::Named(Named::F4) => Some(0x73),
+        Key::Named(Named::F5) => Some(0x74),
+        Key::Named(Named::F6) => Some(0x75),
+        Key::Named(Named::F7) => Some(0x76),
+        Key::Named(Named::F8) => Some(0x77),
+        Key::Named(Named::F9) => Some(0x78),
+        Key::Named(Named::F10) => Some(0x79),
+        Key::Named(Named::F11) => Some(0x7A),
+        Key::Named(Named::F12) => Some(0x7B),
+        Key::Character(s) => match s {
+            "`" | "~" | "ё" | "Ё" => Some(VK_OEM_3_CODE),
+            c if c.len() == 1 => {
+                let ch = c.chars().next()?.to_ascii_uppercase();
+                if ch.is_ascii_alphanumeric() {
+                    Some(ch as u32)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn vk_to_display_name(vk: u32) -> String {
+    match vk {
+        0x41..=0x5A | 0x30..=0x39 => (vk as u8 as char).to_string(),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        0x60..=0x69 => format!("Num{}", vk - 0x60),
+        0x6A => String::from("Num*"),
+        0x6B => String::from("Num+"),
+        0x6D => String::from("Num-"),
+        0x6E => String::from("Num."),
+        0x6F => String::from("Num/"),
+        VK_OEM_3_CODE => String::from("`"),
+        0xBD => String::from("-"),
+        0xBB => String::from("="),
+        0xDB => String::from("["),
+        0xDD => String::from("]"),
+        0xDC => String::from("\\"),
+        0xBA => String::from(";"),
+        0xDE => String::from("'"),
+        0xBC => String::from(","),
+        0xBE => String::from("."),
+        0xBF => String::from("/"),
+        0x20 => String::from("Space"),
+        0x09 => String::from("Tab"),
+        0x0D => String::from("Enter"),
+        0x08 => String::from("Backspace"),
+        0x2E => String::from("Delete"),
+        0x2D => String::from("Insert"),
+        0x24 => String::from("Home"),
+        0x23 => String::from("End"),
+        0x21 => String::from("PgUp"),
+        0x22 => String::from("PgDn"),
+        0x25 => String::from("Left"),
+        0x26 => String::from("Up"),
+        0x27 => String::from("Right"),
+        0x28 => String::from("Down"),
+        0x13 => String::from("Pause"),
+        0x91 => String::from("ScrollLock"),
+        _ => format!("Key({vk:#X})"),
+    }
+}
+
+pub(crate) fn default_quick_add_hotkey() -> Option<HotkeyBinding> {
+    Some(HotkeyBinding::default_quick_add())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsSubpage {
+    Main,
+    Hotkeys,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InlinePickerAnchor {
+    Main,
+    QuickAdd,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub(crate) struct AppSettings {
     #[serde(default = "default_darkness")]
@@ -49,6 +347,8 @@ pub(crate) struct AppSettings {
     pub(crate) blur_opacity: u8,
     #[serde(default)]
     pub(crate) always_on_top: bool,
+    #[serde(default = "default_quick_add_hotkey")]
+    pub(crate) quick_add_hotkey: Option<HotkeyBinding>,
 }
 
 impl Default for AppSettings {
@@ -57,6 +357,7 @@ impl Default for AppSettings {
             darkness: 80,
             blur_opacity: 100,
             always_on_top: false,
+            quick_add_hotkey: default_quick_add_hotkey(),
         }
     }
 }
@@ -302,5 +603,54 @@ pub(crate) fn hit_test_folder_drop(
         y += h + gap;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_binding_display_and_capture() {
+        let def = HotkeyBinding::default_quick_add();
+        assert_eq!(def.display_label(), "Alt + `");
+
+        let captured = HotkeyBinding::from_iced_key(
+            &iced::keyboard::Key::Character("ё".into()),
+            &iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Backquote),
+            iced::keyboard::Modifiers::ALT,
+        )
+        .expect("alt+backquote");
+        assert_eq!(captured, def);
+
+        let single_f2 = HotkeyBinding::from_iced_key(
+            &iced::keyboard::Key::Named(iced::keyboard::key::Named::F2),
+            &iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::F2),
+            iced::keyboard::Modifiers::empty(),
+        )
+        .expect("single f2");
+        assert_eq!(single_f2.modifiers, 0);
+        assert_eq!(single_f2.vk, 0x71);
+        assert_eq!(single_f2.display_label(), "F2");
+
+        let bare_alt = HotkeyBinding::from_iced_key(
+            &iced::keyboard::Key::Named(iced::keyboard::key::Named::Alt),
+            &iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::AltLeft),
+            iced::keyboard::Modifiers::ALT,
+        );
+        assert!(bare_alt.is_none());
+    }
+
+    #[test]
+    fn settings_deserialize_without_hotkey_uses_default() {
+        let old_json = r#"{"darkness":70,"blur_opacity":80,"always_on_top":true}"#;
+        let settings: AppSettings = serde_json::from_str(old_json).expect("deserialize");
+        assert_eq!(settings.darkness, 70);
+        assert_eq!(settings.blur_opacity, 80);
+        assert!(settings.always_on_top);
+        assert_eq!(
+            settings.quick_add_hotkey,
+            Some(HotkeyBinding::default_quick_add())
+        );
+    }
 }
 

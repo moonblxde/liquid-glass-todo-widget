@@ -195,3 +195,107 @@ pub(crate) fn compute_folder_window_height(
     let cap = max_height.max(FOLDER_MIN_HEIGHT);
     ((raw.clamp(FOLDER_MIN_HEIGHT, cap)) / 4.0).ceil() * 4.0
 }
+
+pub(crate) fn compute_quick_add_window_height(input_text: &str) -> f32 {
+    let lh = iced::widget::text::LineHeight::Absolute(iced::Pixels(18.0));
+    let avail_w = (QUICK_ADD_WIDTH - 24.0 - 38.0 - 26.0).max(80.0);
+    let text_h = measure_wrapped_text_height_lh(input_text, avail_w, 13.5, lh, NUNITO_SEMIBOLD);
+    let box_h = inline_input_box_height(text_h);
+    let raw = 12.0 + box_h + 6.0 + 24.0 + 12.0;
+    (raw / 4.0).ceil() * 4.0
+}
+
+pub(crate) fn compute_hotkeys_menu_height(item_count: usize, has_error: bool) -> f32 {
+    let row_h = 28.0;
+    let row_gap = 4.0;
+    let list_h = if item_count == 0 {
+        row_h
+    } else {
+        (item_count as f32) * row_h + (item_count.saturating_sub(1) as f32) * row_gap
+    };
+    let err_h = if has_error { 20.0 } else { 0.0 };
+    let raw = 16.0 + 24.0 + 4.0 + (SEPARATOR_HEIGHT + 4.0) + 4.0 + list_h + err_h;
+    let rounded = (raw.clamp(HOTKEYS_MIN_HEIGHT, HOTKEYS_MAX_HEIGHT) / 4.0).ceil() * 4.0;
+    rounded.min(HOTKEYS_MAX_HEIGHT)
+}
+
+pub(crate) fn measure_cursor_y_range(
+    content: &text_editor::Content,
+    avail_w: f32,
+    font_size: f32,
+    line_height_px: f32,
+    font: Font,
+    top_padding: f32,
+) -> (f32, f32) {
+    let cursor = content.cursor().position;
+    let lh = iced::widget::text::LineHeight::Absolute(iced::Pixels(line_height_px));
+
+    let mut before_h = 0.0f32;
+    for line_idx in 0..cursor.line {
+        let line_cow = content.line(line_idx);
+        let text_str = line_cow.as_ref().map(|c| c.text.as_ref()).unwrap_or("");
+        if text_str.is_empty() {
+            before_h += line_height_px;
+        } else {
+            before_h += measure_wrapped_text_height_lh(text_str, avail_w, font_size, lh, font)
+                .max(line_height_px);
+        }
+    }
+
+    let in_line_offset = if cursor.column == 0 {
+        0.0
+    } else {
+        let line_cow = content.line(cursor.line);
+        let text_str = line_cow.as_ref().map(|c| c.text.as_ref()).unwrap_or("");
+        let prefix: String = text_str.chars().take(cursor.column).collect();
+        if prefix.is_empty() {
+            0.0
+        } else {
+            let ph = measure_wrapped_text_height_lh(&prefix, avail_w, font_size, lh, font);
+            (ph - line_height_px).max(0.0)
+        }
+    };
+
+    let y_top = top_padding + before_h + in_line_offset;
+    (y_top, y_top + line_height_px)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn measure_cursor_y_range_tracks_multiline_and_wrapped_text() {
+        let content = text_editor::Content::with_text("line1\nline2\nline3");
+        let (top, bot) = measure_cursor_y_range(&content, 240.0, 14.0, 20.0, NUNITO_SEMIBOLD, 6.0);
+        assert!(top >= 6.0);
+        assert!((bot - top - 20.0).abs() < 0.01);
+
+        let mut c2 = text_editor::Content::with_text("line1\nline2\nline3");
+        c2.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        let (top_end, bot_end) =
+            measure_cursor_y_range(&c2, 240.0, 14.0, 20.0, NUNITO_SEMIBOLD, 6.0);
+        assert!(top_end >= 45.0, "expected end cursor on 3rd line, got {top_end}");
+        assert!((bot_end - top_end - 20.0).abs() < 0.01);
+
+        let long_line = "word ".repeat(40);
+        let mut c3 = text_editor::Content::with_text(&long_line);
+        c3.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        let (top_wrap, _) =
+            measure_cursor_y_range(&c3, 180.0, 14.0, 20.0, NUNITO_SEMIBOLD, 6.0);
+        assert!(top_wrap > 26.0, "expected wrapped cursor below line 1, got {top_wrap}");
+    }
+
+    #[test]
+    fn compute_hotkeys_menu_height_scales_and_caps() {
+        let h1 = compute_hotkeys_menu_height(1, false);
+        let h1_err = compute_hotkeys_menu_height(1, true);
+        let h10 = compute_hotkeys_menu_height(10, false);
+        assert_eq!(h1, 84.0);
+        assert_eq!(h1_err, 104.0);
+        assert_eq!(h10, HOTKEYS_MAX_HEIGHT);
+        assert_eq!(h1 % 4.0, 0.0);
+        assert_eq!(h1_err % 4.0, 0.0);
+        assert_eq!(h10 % 4.0, 0.0);
+    }
+}

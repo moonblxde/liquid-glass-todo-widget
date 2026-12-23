@@ -27,6 +27,7 @@ Liquid Glass Todo Widget is a lightweight portable task list widget for Windows 
 - **Projects and tasks**: organize items into project folders with a shared counter and progress bar; empty projects are preserved.
 - **Drag and drop**: reorder tasks and projects or drag a task directly onto a project folder.
 - **View and edit**: work comfortably with both short and long multi-line tasks inline or in a dedicated view/edit popup.
+- **Quick Add (`Alt + \``)**: global hotkey popup to create tasks from anywhere (customizable in Settings -> Hotkeys).
 - **Undo deletion**: quick undo bar when deleting a task, project, or clearing completed items.
 - **System tray and autostart**: hide or restore from the system tray, with optional launch at Windows startup.
 - **Built-in auto-update**: automatic and manual checks for new versions via GitHub Releases with file integrity verification.
@@ -51,6 +52,7 @@ No installation required — it ships as a single portable executable.
 | `Enter` / `Shift + Enter` | Save item / insert a new line |
 | `Ctrl + Backspace` / `Ctrl + Delete` | Delete previous / next word |
 | `Esc` | Close the active input, editor, or menu |
+| `Alt + \`` | Toggle the Quick Add popup window |
 | Drag header area / window edges | Move or resize the widget |
 
 ## Data & Privacy

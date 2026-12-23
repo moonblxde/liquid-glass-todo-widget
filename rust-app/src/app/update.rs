@@ -77,6 +77,13 @@ impl App {
                         let cur_y = anim.target_y + anim.slide_dy * (1.0 - eased);
                         win32_glass::sync_popup_anim(h, cur_x, cur_y, eased);
                     }
+                    if Some(id) == self.quick_add_window_id {
+                        win32_glass::force_foreground_window(h);
+                        return Task::batch([
+                            window::gain_focus(id),
+                            operation::focus(WidgetId::new(QUICK_ADD_INPUT_ID)),
+                        ]);
+                    }
                 }
                 Task::none()
             }
@@ -133,6 +140,9 @@ impl App {
                 if Some(id) == self.inline_picker_window_id {
                     return self.close_inline_picker();
                 }
+                if Some(id) == self.quick_add_window_id && self.inline_picker_window_id.is_none() {
+                    return self.close_quick_add_window();
+                }
                 if Some(id) == self.folder_window_id
                     && self.ctx_menu_window_id.is_none()
                     && self.project_picker_window_id.is_none()
@@ -147,8 +157,22 @@ impl App {
                     win32_glass::destroy_backdrop_for_hwnd(h);
                 }
                 if Some(id) == self.menu_window_id {
+                    self.flush_dirty_settings();
+                    if self.recording_hotkey.take().is_some() {
+                        if let Some(hm) = &self.hotkey_manager {
+                            hm.resume();
+                        }
+                    }
+                    self.settings_subpage = SettingsSubpage::Main;
+                    self.hotkey_info_hovered = None;
+                    self.hotkey_info_anim = 0.0;
                     self.menu_window_id = None;
                     self.menu_closed_at = Some(Instant::now());
+                } else if Some(id) == self.quick_add_window_id {
+                    self.quick_add_window_id = None;
+                    self.quick_add_closed_at = Some(Instant::now());
+                    self.quick_add_content = text_editor::Content::new();
+                    self.quick_add_scroll.reset();
                 } else if Some(id) == self.detail_window_id {
                     self.detail_window_id = None;
                     if let Some(task_id) = self.detail_task_id.take() {
@@ -210,6 +234,9 @@ impl App {
                 if Some(id) == self.inline_picker_window_id {
                     return self.close_inline_picker();
                 }
+                if Some(id) == self.quick_add_window_id {
+                    return self.close_quick_add_window();
+                }
                 if Some(id) == self.folder_window_id {
                     return self.close_folder_window(true);
                 }
@@ -264,14 +291,21 @@ impl App {
                 self.set_input_open(open)
             }
             Message::InputEditorAction(action) => {
-                let is_edit = matches!(&action, text_editor::Action::Edit(_));
+                let is_scroll = matches!(&action, text_editor::Action::Scroll { .. });
                 self.input_content.perform(action);
-                if is_edit {
-                    let cur = self.input_content.cursor().position;
-                    let total_lines = self.input_content.line_count();
-                    if cur.line + 1 >= total_lines {
-                        return operation::snap_to_end(WidgetId::new(INPUT_SCROLL_ID));
-                    }
+                if !is_scroll {
+                    let avail_w = (self.bounds.width - 28.0 - 38.0 - 26.0).max(80.0);
+                    let fallback_vp = self.inline_input_current_box_height() - 4.0;
+                    return Self::ensure_editor_cursor_visible(
+                        &self.input_content,
+                        &mut self.input_scroll,
+                        INPUT_SCROLL_ID,
+                        avail_w,
+                        13.5,
+                        18.0,
+                        5.0,
+                        fallback_vp,
+                    );
                 }
                 Task::none()
             }
@@ -450,9 +484,72 @@ impl App {
                         still_animating = true;
                     }
                 }
+                if self.clear_btn_hovered {
+                    let delay_done = self.clear_tooltip_anim > 0.001
+                        || self.clear_btn_hover_since.is_some_and(|t| {
+                            t.elapsed() >= Duration::from_millis(TOOLTIP_DELAY_MS)
+                        });
+                    if delay_done {
+                        if self.clear_tooltip_anim < 1.0 {
+                            self.clear_tooltip_anim =
+                                (self.clear_tooltip_anim + dt * (1.0 / 0.15)).min(1.0);
+                            if self.clear_tooltip_anim < 1.0 {
+                                still_animating = true;
+                            }
+                        }
+                    } else {
+                        still_animating = true;
+                    }
+                } else if self.clear_tooltip_anim > 0.0 {
+                    self.clear_tooltip_anim =
+                        (self.clear_tooltip_anim - dt * (1.0 / 0.15)).max(0.0);
+                    if self.clear_tooltip_anim > 0.0 {
+                        still_animating = true;
+                    }
+                }
+                if self.hotkey_info_hovered.is_some() {
+                    let delay_done = self.hotkey_info_anim > 0.001
+                        || self.hotkey_info_hover_since.is_some_and(|t| {
+                            t.elapsed() >= Duration::from_millis(TOOLTIP_DELAY_MS)
+                        });
+                    if delay_done {
+                        if self.hotkey_info_anim < 1.0 {
+                            self.hotkey_info_anim =
+                                (self.hotkey_info_anim + dt * (1.0 / 0.15)).min(1.0);
+                            if self.hotkey_info_anim < 1.0 {
+                                still_animating = true;
+                            }
+                        }
+                    } else {
+                        still_animating = true;
+                    }
+                } else if self.hotkey_info_anim > 0.0 {
+                    self.hotkey_info_anim = (self.hotkey_info_anim - dt * (1.0 / 0.15)).max(0.0);
+                    if self.hotkey_info_anim > 0.0 {
+                        still_animating = true;
+                    }
+                }
+
+                let progress_target = self.progress_target_ratio();
+                if (self.progress_anim - progress_target).abs() > 0.0005 {
+                    let factor = 1.0 - (-dt * 12.0).exp();
+                    self.progress_anim += (progress_target - self.progress_anim) * factor;
+                    if (self.progress_anim - progress_target).abs() <= 0.0005 {
+                        self.progress_anim = progress_target;
+                    } else {
+                        still_animating = true;
+                    }
+                }
+
                 if self.input_scroll.animating {
                     tasks.push(self.input_scroll.tick(dt, INPUT_SCROLL_ID));
                     if self.input_scroll.animating {
+                        still_animating = true;
+                    }
+                }
+                if self.quick_add_scroll.animating {
+                    tasks.push(self.quick_add_scroll.tick(dt, QUICK_ADD_INPUT_SCROLL_ID));
+                    if self.quick_add_scroll.animating {
                         still_animating = true;
                     }
                 }
@@ -528,6 +625,12 @@ impl App {
                 if self.inline_picker_scroll.animating {
                     tasks.push(self.inline_picker_scroll.tick(dt, INLINE_PICKER_SCROLL_ID));
                     if self.inline_picker_scroll.animating {
+                        still_animating = true;
+                    }
+                }
+                if self.hotkeys_scroll.animating {
+                    tasks.push(self.hotkeys_scroll.tick(dt, HOTKEYS_LIST_SCROLL_ID));
+                    if self.hotkeys_scroll.animating {
                         still_animating = true;
                     }
                 }
@@ -632,6 +735,27 @@ impl App {
 
                     if need_recompute {
                         self.recompute_drag_target();
+                    }
+                }
+
+                if self.blur_dirty_commit {
+                    if self
+                        .blur_last_commit
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(16))
+                    {
+                        self.blur_dirty_commit = false;
+                        self.blur_last_commit = Some(now);
+                        if let Some(target_id) = self.main_window_id.or(self.menu_window_id) {
+                            let val = self.settings.blur_opacity;
+                            tasks.push(
+                                window::run(target_id, move |_| {
+                                    win32_glass::update_all_blur_opacity(val);
+                                })
+                                .discard(),
+                            );
+                        }
+                    } else {
+                        still_animating = true;
                     }
                 }
 
@@ -787,14 +911,20 @@ impl App {
                 }
             }
             Message::EditingEditorAction(action) => {
-                let is_edit = matches!(&action, text_editor::Action::Edit(_));
+                let is_scroll = matches!(&action, text_editor::Action::Scroll { .. });
                 self.editing_content.perform(action);
-                if is_edit {
-                    let cur = self.editing_content.cursor().position;
-                    let total_lines = self.editing_content.line_count();
-                    if cur.line + 1 >= total_lines {
-                        return operation::snap_to_end(WidgetId::new(EDIT_INLINE_SCROLL_ID));
-                    }
+                if !is_scroll {
+                    let avail_w = (self.bounds.width - 28.0 - 48.0).max(80.0);
+                    return Self::ensure_editor_cursor_visible(
+                        &self.editing_content,
+                        &mut self.edit_scroll,
+                        EDIT_INLINE_SCROLL_ID,
+                        avail_w,
+                        14.0,
+                        20.0,
+                        4.0,
+                        88.0,
+                    );
                 }
                 Task::none()
             }
@@ -816,32 +946,60 @@ impl App {
             }
             Message::DetailEditorAction(action) => {
                 let is_edit = matches!(&action, text_editor::Action::Edit(_));
+                let is_scroll = matches!(&action, text_editor::Action::Scroll { .. });
                 self.detail_content.perform(action);
-                if is_edit {
+                if !is_scroll {
                     let mut cmds = Vec::new();
-                    if let Some(detail_id) = self.detail_window_id {
-                        let max_h = self.bounds.height.clamp(220.0, DETAIL_MAX_HEIGHT);
-                        let new_h =
-                            compute_detail_window_height(&self.detail_content.text(), max_h);
-                        cmds.push(window::resize(detail_id, Size::new(DETAIL_WIDTH, new_h)));
+                    let max_h = self.bounds.height.clamp(220.0, DETAIL_MAX_HEIGHT);
+                    let new_h = compute_detail_window_height(&self.detail_content.text(), max_h);
+                    if is_edit {
+                        if let Some(detail_id) = self.detail_window_id {
+                            cmds.push(window::resize(detail_id, Size::new(DETAIL_WIDTH, new_h)));
+                        }
                     }
-                    let cur = self.detail_content.cursor().position;
-                    let total_lines = self.detail_content.line_count();
-                    if cur.line + 1 >= total_lines {
-                        cmds.push(operation::snap_to_end(WidgetId::new(DETAIL_EDIT_SCROLL_ID)));
-                    }
+                    let fallback_vp = (new_h - 68.0).max(DETAIL_LINE_HEIGHT);
+                    cmds.push(Self::ensure_editor_cursor_visible(
+                        &self.detail_content,
+                        &mut self.detail_scroll,
+                        DETAIL_EDIT_SCROLL_ID,
+                        DETAIL_WIDTH - 48.0,
+                        14.0,
+                        DETAIL_LINE_HEIGHT,
+                        6.0,
+                        fallback_vp,
+                    ));
                     return Task::batch(cmds);
                 }
                 Task::none()
             }
             Message::DetailSubmit => self.close_detail(true),
             Message::EscapePressed => {
+                if self.recording_hotkey.take().is_some() {
+                    if let Some(hm) = &self.hotkey_manager {
+                        hm.resume();
+                    }
+                    return Task::none();
+                }
                 if self.drag.is_some() {
                     self.drag = None;
                     return Task::none();
                 }
                 if self.inline_picker_window_id.is_some() {
-                    return self.close_inline_picker();
+                    let was_quick_add = self.inline_picker_anchor == InlinePickerAnchor::QuickAdd;
+                    let close = self.close_inline_picker();
+                    if was_quick_add {
+                        if let Some(qid) = self.quick_add_window_id {
+                            return Task::batch([
+                                close,
+                                window::gain_focus(qid),
+                                operation::focus(WidgetId::new(QUICK_ADD_INPUT_ID)),
+                            ]);
+                        }
+                    }
+                    return close;
+                }
+                if self.quick_add_window_id.is_some() {
+                    return self.close_quick_add_window();
                 }
                 if self.ctx_menu_window_id.is_some() {
                     return self.close_ctx_menu();
@@ -875,6 +1033,9 @@ impl App {
                 Task::none()
             }
             Message::ClearCompleted => {
+                self.clear_btn_hovered = false;
+                self.clear_btn_hover_since = None;
+                self.kick_animation();
                 self.commit_editing();
                 self.commit_folder_rename();
                 let close_detail = if let Some(tid) = &self.detail_task_id {
@@ -908,37 +1069,35 @@ impl App {
             }
             Message::DarknessChanged(val) => {
                 self.settings.darkness = val;
-                save_settings(&self.settings);
+                self.settings_dirty = true;
                 Task::none()
             }
             Message::BlurOpacityChanged(val) => {
+                if self.settings.blur_opacity == val {
+                    return Task::none();
+                }
                 self.settings.blur_opacity = val;
-                save_settings(&self.settings);
-                let tasks: Vec<Task<Message>> = [
-                    self.main_window_id,
-                    self.menu_window_id,
-                    self.detail_window_id,
-                    self.folder_window_id,
-                    self.ctx_menu_window_id,
-                    self.project_picker_window_id,
-                    self.inline_picker_window_id,
-                ]
-                .into_iter()
-                .flatten()
-                .map(|id| {
-                    window::run(id, move |win| {
-                        if let Ok(handle) = win.window_handle() {
-                            if let window::raw_window_handle::RawWindowHandle::Win32(h) =
-                                handle.as_raw()
-                            {
-                                win32_glass::apply_acrylic(h.hwnd.get(), val);
-                            }
-                        }
-                    })
-                    .discard()
-                })
-                .collect();
-                Task::batch(tasks)
+                self.settings_dirty = true;
+                let flush_now = val == 0
+                    || val == 100
+                    || self
+                        .blur_last_commit
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(16));
+                if flush_now {
+                    self.blur_dirty_commit = false;
+                    self.blur_last_commit = Some(Instant::now());
+                    if let Some(target_id) = self.main_window_id.or(self.menu_window_id) {
+                        return window::run(target_id, move |_| {
+                            win32_glass::update_all_blur_opacity(val);
+                        })
+                        .discard();
+                    }
+                    Task::none()
+                } else {
+                    self.blur_dirty_commit = true;
+                    self.kick_animation();
+                    Task::none()
+                }
             }
             Message::OpenOptionsMenu => {
                 self.commit_editing();
@@ -1127,6 +1286,9 @@ impl App {
                         save_folders(&self.folders);
                         match spawn_apply_update_and_prepare_exit(&staged_path) {
                             Ok(()) => {
+                                if let Some(mut hm) = self.hotkey_manager.take() {
+                                    hm.shutdown();
+                                }
                                 if let Some(mut tray) = self.tray_state.take() {
                                     tray.shutdown();
                                 }
@@ -1157,10 +1319,14 @@ impl App {
                 if !removing_ids.is_empty() {
                     self.tasks.retain(|t| !removing_ids.contains(&t.id));
                 }
+                self.settings_dirty = false;
                 save_settings(&self.settings);
                 save_bounds(&self.bounds);
                 save_tasks(&self.tasks);
                 save_folders(&self.folders);
+                if let Some(mut hm) = self.hotkey_manager.take() {
+                    hm.shutdown();
+                }
                 if let Some(mut tray) = self.tray_state.take() {
                     tray.shutdown();
                 }
@@ -1185,6 +1351,7 @@ impl App {
                 }
             }
             Message::DesktopZCheck => {
+                self.flush_dirty_settings();
                 if self.tray_state.is_none() && self.last_tray_check.elapsed() >= Duration::from_secs(2) {
                     self.ensure_tray();
                 }
@@ -1197,6 +1364,8 @@ impl App {
             }
             Message::ClearBtnHover(hovered) => {
                 self.clear_btn_hovered = hovered;
+                self.clear_btn_hover_since = if hovered { Some(Instant::now()) } else { None };
+                self.kick_animation();
                 Task::none()
             }
             Message::FolderHover(id, entered) => {
@@ -1238,14 +1407,32 @@ impl App {
             }
             Message::FolderInputEditorAction(action) => {
                 let is_edit = matches!(&action, text_editor::Action::Edit(_));
+                let is_scroll = matches!(&action, text_editor::Action::Scroll { .. });
                 self.folder_input_content.perform(action);
-                if is_edit {
-                    let mut cmds = vec![self.resize_folder_window()];
-                    let cur = self.folder_input_content.cursor().position;
-                    let total_lines = self.folder_input_content.line_count();
-                    if cur.line + 1 >= total_lines {
-                        cmds.push(operation::snap_to_end(WidgetId::new(FOLDER_INPUT_SCROLL_ID)));
+                if !is_scroll {
+                    let mut cmds = Vec::new();
+                    if is_edit {
+                        cmds.push(self.resize_folder_window());
                     }
+                    let avail_w = (DETAIL_WIDTH - 24.0 - 38.0 - 20.0).max(80.0);
+                    let th = measure_wrapped_text_height_lh(
+                        &self.folder_input_content.text(),
+                        avail_w,
+                        13.5,
+                        iced::widget::text::LineHeight::Absolute(iced::Pixels(18.0)),
+                        NUNITO_SEMIBOLD,
+                    );
+                    let fallback_vp = inline_input_box_height(th) - 4.0;
+                    cmds.push(Self::ensure_editor_cursor_visible(
+                        &self.folder_input_content,
+                        &mut self.folder_input_scroll,
+                        FOLDER_INPUT_SCROLL_ID,
+                        avail_w,
+                        13.5,
+                        18.0,
+                        5.0,
+                        fallback_vp,
+                    ));
                     return Task::batch(cmds);
                 }
                 Task::none()
@@ -1305,14 +1492,27 @@ impl App {
             }
             Message::FolderDetailEditorAction(action) => {
                 let is_edit = matches!(&action, text_editor::Action::Edit(_));
+                let is_scroll = matches!(&action, text_editor::Action::Scroll { .. });
                 self.folder_detail_content.perform(action);
-                if is_edit {
-                    let mut cmds = vec![self.resize_folder_window()];
-                    let cur = self.folder_detail_content.cursor().position;
-                    let total_lines = self.folder_detail_content.line_count();
-                    if cur.line + 1 >= total_lines {
-                        cmds.push(operation::snap_to_end(WidgetId::new(FOLDER_EDIT_SCROLL_ID)));
+                if !is_scroll {
+                    let mut cmds = Vec::new();
+                    if is_edit {
+                        cmds.push(self.resize_folder_window());
                     }
+                    let max_h = self.bounds.height.clamp(220.0, DETAIL_MAX_HEIGHT);
+                    let new_h =
+                        compute_folder_detail_height(&self.folder_detail_content.text(), true, max_h);
+                    let fallback_vp = (new_h - 80.0).max(DETAIL_LINE_HEIGHT);
+                    cmds.push(Self::ensure_editor_cursor_visible(
+                        &self.folder_detail_content,
+                        &mut self.folder_detail_scroll,
+                        FOLDER_EDIT_SCROLL_ID,
+                        DETAIL_WIDTH - 48.0,
+                        14.0,
+                        DETAIL_LINE_HEIGHT,
+                        6.0,
+                        fallback_vp,
+                    ));
                     return Task::batch(cmds);
                 }
                 Task::none()
@@ -1506,7 +1706,9 @@ impl App {
                 Task::none()
             }
             Message::ToggleInlineProjectPicker => {
-                if self.inline_picker_window_id.is_some() {
+                if self.inline_picker_window_id.is_some()
+                    && self.inline_picker_anchor == InlinePickerAnchor::Main
+                {
                     return self.close_inline_picker();
                 }
                 if self
@@ -1515,6 +1717,7 @@ impl App {
                 {
                     return Task::none();
                 }
+                self.inline_picker_anchor = InlinePickerAnchor::Main;
                 self.inline_picker_search.clear();
                 self.inline_picker_creating_new = false;
                 self.inline_picker_new_name.clear();
@@ -1555,17 +1758,29 @@ impl App {
                 self.resize_inline_picker()
             }
             Message::InlinePickerSelect(fid_opt) => {
-                self.input_target_folder_id = fid_opt;
+                let is_quick_add = self.inline_picker_anchor == InlinePickerAnchor::QuickAdd;
+                if is_quick_add {
+                    self.quick_add_target_folder_id = fid_opt;
+                } else {
+                    self.input_target_folder_id = fid_opt;
+                }
                 let close_task = self.close_inline_picker();
-                if let Some(main_id) = self.main_window_id {
-                    Task::batch([
+                if is_quick_add {
+                    if let Some(qid) = self.quick_add_window_id {
+                        return Task::batch([
+                            close_task,
+                            window::gain_focus(qid),
+                            operation::focus(WidgetId::new(QUICK_ADD_INPUT_ID)),
+                        ]);
+                    }
+                } else if let Some(main_id) = self.main_window_id {
+                    return Task::batch([
                         close_task,
                         window::gain_focus(main_id),
                         operation::focus(WidgetId::new(NEW_TASK_INPUT_ID)),
-                    ])
-                } else {
-                    close_task
+                    ]);
                 }
+                close_task
             }
             Message::InlinePickerStartNew => {
                 self.inline_picker_creating_new = true;
@@ -1592,9 +1807,24 @@ impl App {
                 });
                 self.folder_anims.insert(new_fid.clone(), 0.0);
                 save_folders(&self.folders);
-                self.input_target_folder_id = Some(new_fid);
+                let is_quick_add = self.inline_picker_anchor == InlinePickerAnchor::QuickAdd;
+                if is_quick_add {
+                    self.quick_add_target_folder_id = Some(new_fid);
+                } else {
+                    self.input_target_folder_id = Some(new_fid);
+                }
                 let close_task = self.close_inline_picker();
-                if let Some(main_id) = self.main_window_id {
+                if is_quick_add {
+                    if let Some(qid) = self.quick_add_window_id {
+                        Task::batch([
+                            close_task,
+                            window::gain_focus(qid),
+                            operation::focus(WidgetId::new(QUICK_ADD_INPUT_ID)),
+                        ])
+                    } else {
+                        close_task
+                    }
+                } else if let Some(main_id) = self.main_window_id {
                     Task::batch([
                         close_task,
                         window::gain_focus(main_id),
@@ -1759,6 +1989,234 @@ impl App {
             Message::DragCancel => {
                 self.drag = None;
                 Task::none()
+            }
+            Message::GlobalHotkeyTriggered(action) => match action {
+                HotkeyAction::QuickAdd => {
+                    if self.recording_hotkey.is_some() {
+                        Task::none()
+                    } else {
+                        self.open_quick_add_window()
+                    }
+                }
+            },
+            Message::HotkeyRegisterStatus(action, ok) => {
+                if action == HotkeyAction::QuickAdd {
+                    self.hotkey_error = if ok {
+                        None
+                    } else {
+                        Some(String::from("Комбинация занята"))
+                    };
+                    if self.settings_subpage == SettingsSubpage::Hotkeys {
+                        return self.resize_menu_window();
+                    }
+                }
+                Task::none()
+            }
+            Message::OpenHotkeysSettings => {
+                self.settings_subpage = SettingsSubpage::Hotkeys;
+                self.hotkey_info_hovered = None;
+                self.hotkey_info_hover_since = None;
+                self.hotkey_info_anim = 0.0;
+                self.hotkeys_scroll.reset();
+                self.resize_menu_window()
+            }
+            Message::CloseHotkeysSettings => {
+                if self.recording_hotkey.take().is_some() {
+                    if let Some(hm) = &self.hotkey_manager {
+                        hm.resume();
+                    }
+                }
+                self.settings_subpage = SettingsSubpage::Main;
+                self.hotkey_info_hovered = None;
+                self.hotkey_info_hover_since = None;
+                self.hotkey_info_anim = 0.0;
+                self.hotkeys_scroll.reset();
+                self.resize_menu_window()
+            }
+            Message::StartRecordingHotkey(action) => {
+                self.recording_hotkey = Some(action);
+                self.hotkey_error = None;
+                if let Some(hm) = &self.hotkey_manager {
+                    hm.pause();
+                }
+                self.resize_menu_window()
+            }
+            Message::HotkeyKeyCaptured(key, physical_key, modifiers) => {
+                let Some(action) = self.recording_hotkey else {
+                    return Task::none();
+                };
+                if action != HotkeyAction::QuickAdd {
+                    return Task::none();
+                }
+                let is_clear = modifiers.is_empty()
+                    && matches!(
+                        key.as_ref(),
+                        iced::keyboard::Key::Named(
+                            iced::keyboard::key::Named::Backspace
+                                | iced::keyboard::key::Named::Delete
+                        )
+                    );
+                if is_clear {
+                    self.settings.quick_add_hotkey = None;
+                    save_settings(&self.settings);
+                    self.recording_hotkey = None;
+                    self.hotkey_error = None;
+                    if let Some(hm) = &self.hotkey_manager {
+                        hm.set_quick_add(None);
+                        hm.resume();
+                    }
+                    return self.resize_menu_window();
+                }
+                if let Some(binding) = HotkeyBinding::from_iced_key(&key, &physical_key, modifiers)
+                {
+                    self.settings.quick_add_hotkey = Some(binding);
+                    save_settings(&self.settings);
+                    self.recording_hotkey = None;
+                    self.hotkey_error = None;
+                    if let Some(hm) = &self.hotkey_manager {
+                        hm.set_quick_add(Some(binding));
+                        hm.resume();
+                    }
+                    return self.resize_menu_window();
+                }
+                Task::none()
+            }
+            Message::HotkeyInfoHover(action_opt) => {
+                self.hotkey_info_hovered = action_opt;
+                self.hotkey_info_hover_since = action_opt.map(|_| Instant::now());
+                self.kick_animation();
+                Task::none()
+            }
+            Message::HotkeysWheel(delta_px, max_y) => Self::apply_wheel(
+                &mut self.hotkeys_scroll,
+                &mut self.anim_last_tick,
+                delta_px,
+                max_y,
+                HOTKEYS_LIST_SCROLL_ID,
+            ),
+            Message::HotkeysScrolled(viewport) => {
+                self.hotkeys_scroll.on_scrolled(viewport);
+                Task::none()
+            }
+            Message::QuickAddEditorAction(action) => {
+                let is_edit = matches!(&action, text_editor::Action::Edit(_));
+                let is_scroll = matches!(&action, text_editor::Action::Scroll { .. });
+                self.quick_add_content.perform(action);
+                if !is_scroll {
+                    let mut cmds = Vec::new();
+                    if is_edit {
+                        cmds.push(self.resize_quick_add_window());
+                    }
+                    let avail_w = (QUICK_ADD_WIDTH - 24.0 - 38.0 - 26.0).max(80.0);
+                    let fallback_vp = self.quick_add_input_box_height() - 4.0;
+                    cmds.push(Self::ensure_editor_cursor_visible(
+                        &self.quick_add_content,
+                        &mut self.quick_add_scroll,
+                        QUICK_ADD_INPUT_SCROLL_ID,
+                        avail_w,
+                        13.5,
+                        18.0,
+                        5.0,
+                        fallback_vp,
+                    ));
+                    return Task::batch(cmds);
+                }
+                Task::none()
+            }
+            Message::QuickAddWheel(delta_px, max_y) => Self::apply_wheel(
+                &mut self.quick_add_scroll,
+                &mut self.anim_last_tick,
+                delta_px,
+                max_y,
+                QUICK_ADD_INPUT_SCROLL_ID,
+            ),
+            Message::QuickAddScrolled(viewport) => {
+                self.quick_add_scroll.on_scrolled(viewport);
+                Task::none()
+            }
+            Message::QuickAddSubmit => {
+                let trimmed = self.quick_add_content.text().trim().to_string();
+                self.quick_add_content = text_editor::Content::new();
+                self.quick_add_scroll.reset();
+                let mut cmds = vec![self.resize_quick_add_window()];
+                if !trimmed.is_empty() {
+                    let id = generate_id();
+                    let folder_id = self.quick_add_target_folder_id.clone();
+                    let matches_open_folder = self.folder_window_id.is_some()
+                        && folder_id.is_some()
+                        && folder_id == self.open_folder_id;
+                    self.tasks.insert(
+                        0,
+                        TaskItem {
+                            id: id.clone(),
+                            text: trimmed,
+                            completed: false,
+                            folder_id,
+                        },
+                    );
+                    self.task_anims.insert(
+                        id,
+                        TaskAnimState {
+                            appear: 0.0,
+                            removing: false,
+                            hover: 0.0,
+                        },
+                    );
+                    save_tasks(&self.tasks);
+                    self.kick_animation();
+                    if matches_open_folder {
+                        cmds.push(self.resize_folder_window());
+                    }
+                }
+                cmds.push(operation::focus(WidgetId::new(QUICK_ADD_INPUT_ID)));
+                Task::batch(cmds)
+            }
+            Message::ToggleQuickAddProjectPicker => {
+                if self.inline_picker_window_id.is_some()
+                    && self.inline_picker_anchor == InlinePickerAnchor::QuickAdd
+                {
+                    return self.close_inline_picker();
+                }
+                if self
+                    .inline_picker_closed_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(220))
+                {
+                    return Task::none();
+                }
+                self.inline_picker_anchor = InlinePickerAnchor::QuickAdd;
+                self.inline_picker_search.clear();
+                self.inline_picker_creating_new = false;
+                self.inline_picker_new_name.clear();
+                self.inline_picker_scroll.reset();
+                let (pos, size) = self.inline_picker_rect();
+                let slide_dy = -8.0;
+                let (win_id, open_task) = window::open(window::Settings {
+                    size,
+                    position: window::Position::Specific(Point::new(pos.x, pos.y + slide_dy)),
+                    visible: false,
+                    decorations: false,
+                    transparent: true,
+                    resizable: false,
+                    level: window::Level::AlwaysOnTop,
+                    exit_on_close_request: false,
+                    platform_specific: window::settings::PlatformSpecific {
+                        skip_taskbar: true,
+                        undecorated_shadow: false,
+                        corner_preference: window::settings::platform::CornerPreference::Round,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+                self.inline_picker_window_id = Some(win_id);
+                self.start_popup_anim(win_id, pos.x, pos.y, 0.0, slide_dy);
+                Task::batch([
+                    self.close_menu(),
+                    self.close_ctx_menu(),
+                    self.close_project_picker(),
+                    open_task.discard(),
+                    window::gain_focus(win_id),
+                    operation::focus(WidgetId::new(INLINE_PICKER_SEARCH_ID)),
+                ])
             }
         }
     }

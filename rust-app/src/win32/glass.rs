@@ -2,7 +2,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::time::{Duration, Instant};
 use windows::core::{h, implement, w, Error, GUID, HSTRING, Interface, PCWSTR, Result};
 use windows::Foundation::{IPropertyValue, PropertyValue, Size as WinSize};
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
@@ -33,11 +32,6 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
-};
-use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows_collections::IIterable;
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute as WinDwmSetWindowAttribute, DWMWINDOWATTRIBUTE,
@@ -59,7 +53,7 @@ use windows::Win32::UI::Accessibility::{
     SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW,
     GetAncestor,
     GetClassNameW, GetCursorPos, GetForegroundWindow, GetTopWindow, GetWindow, GetWindowLongPtrW,
     GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, KillTimer, PostMessageW,
@@ -76,6 +70,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
 };
 use windows_numerics::Vector2;
+
+use crate::win32::live_capture;
 
 const WM_APP_WIN_D_RESTORE: u32 = WM_APP + 77;
 const WM_APP_WIN_D_EXIT: u32 = WM_APP + 78;
@@ -461,6 +457,7 @@ pub fn prepare_window_styles(hwnd_key: isize, is_main: bool, is_undo: bool, alwa
             &disable_transitions as *const i32 as *const c_void,
             4,
         );
+        live_capture::apply_capture_exclusion(hwnd);
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         let next_ex = enforce_tool_window_exstyle(ex);
         if next_ex != ex {
@@ -748,7 +745,7 @@ pub struct WinDHook(HWINEVENTHOOK);
 
 impl Drop for WinDHook {
     fn drop(&mut self) {
-        if !self.0 .0.is_null() {
+        if !self.0.0.is_null() {
             unsafe {
                 let _ = UnhookWinEvent(self.0);
             }
@@ -758,7 +755,7 @@ impl Drop for WinDHook {
 
 pub fn install_win_d_hook() -> Option<WinDHook> {
     unsafe {
-        let hook = SetWinEventHook(
+        let sys_hook = SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_MINIMIZEEND,
             None,
@@ -767,11 +764,10 @@ pub fn install_win_d_hook() -> Option<WinDHook> {
             0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         );
-        if hook.0.is_null() {
-            None
-        } else {
-            Some(WinDHook(hook))
+        if sys_hook.0.is_null() {
+            return None;
         }
+        Some(WinDHook(sys_hook))
     }
 }
 
@@ -802,72 +798,6 @@ pub(crate) struct DesktopSnapshot {
     pub(crate) pixels: Vec<u8>,
 }
 
-pub(crate) fn capture_desktop_wallpaper_bgra() -> Option<DesktopSnapshot> {
-    unsafe {
-        let progman = FindWindowW(w!("Progman"), None).ok()?;
-        if progman.0.is_null() {
-            return None;
-        }
-        let mut rect = RECT::default();
-        GetWindowRect(progman, &mut rect).ok()?;
-        let width = rect.right - rect.left;
-        let height = rect.bottom - rect.top;
-        if width <= 0 || height <= 0 {
-            return None;
-        }
-        let mem_dc = CreateCompatibleDC(None);
-        if mem_dc.0.is_null() {
-            return None;
-        }
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits_ptr: *mut c_void = std::ptr::null_mut();
-        let Ok(hbmp) =
-            CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
-        else {
-            let _ = DeleteDC(mem_dc);
-            return None;
-        };
-        if hbmp.0.is_null() || bits_ptr.is_null() {
-            let _ = DeleteDC(mem_dc);
-            return None;
-        }
-        let old_obj: HGDIOBJ = SelectObject(mem_dc, hbmp.into());
-        let ok = PrintWindow(progman, mem_dc, PRINT_WINDOW_FLAGS(2)).as_bool(); // PW_RENDERFULLCONTENT
-        let result = if ok {
-            let byte_len = (width as usize) * (height as usize) * 4;
-            let src = std::slice::from_raw_parts(bits_ptr as *const u8, byte_len);
-            let mut pixels = src.to_vec();
-            for chunk in pixels.chunks_exact_mut(4) {
-                chunk[3] = 0xFF;
-            }
-            Some(DesktopSnapshot {
-                origin_x: rect.left,
-                origin_y: rect.top,
-                width,
-                height,
-                pixels,
-            })
-        } else {
-            None
-        };
-        let _ = SelectObject(mem_dc, old_obj);
-        let _ = DeleteObject(hbmp.into());
-        let _ = DeleteDC(mem_dc);
-        result
-    }
-}
-
 struct CompRuntime {
     _dq: Option<DispatcherQueueController>,
     compositor: Compositor,
@@ -879,7 +809,6 @@ struct CompRuntime {
     snap_origin_y: i32,
     snap_w: i32,
     snap_h: i32,
-    last_refresh: Instant,
 }
 
 struct BackdropHost {
@@ -888,8 +817,6 @@ struct BackdropHost {
     visual: SpriteVisual,
     effect_brush: CompositionEffectBrush,
     surface_brush: CompositionSurfaceBrush,
-    host_backdrop_brush: Option<CompositionBrush>,
-    use_live_host_backdrop: bool,
     blur_pct: u8,
     popup_alpha: f32,
     visible_now: bool,
@@ -977,6 +904,41 @@ unsafe extern "system" fn host_subclass_proc(
         } else if is_main && (wparam.0 as i32) == GWL_STYLE.0 {
             ss.styleNew &= !(WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0);
         }
+    }
+
+    if is_main && msg == live_capture::WM_APP_LIVE_FRAME {
+        if let Some(snap) = live_capture::take_latest_frame() {
+                let origin = COMP_RUNTIME.with(|cell| {
+                    let Ok(mut opt) = cell.try_borrow_mut() else {
+                        return None;
+                    };
+                    let rt = opt.as_mut()?;
+                    let _ = upload_snapshot_to_surface(rt, &snap);
+                    Some((rt.snap_origin_x, rt.snap_origin_y))
+                });
+                if let Some((origin_x, origin_y)) = origin {
+                    let hosts: Vec<(isize, CompositionSurfaceBrush)> = BACKDROP_HOSTS.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .map(|map| {
+                                map.iter()
+                                    .map(|(k, h)| (*k, h.surface_brush.clone()))
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    });
+                    for (hwnd_key, brush) in hosts {
+                        let mut rect = RECT::default();
+                        if GetWindowRect(HWND(hwnd_key as *mut c_void), &mut rect).is_ok() {
+                            let _ = brush.SetOffset(Vector2 {
+                                X: -(rect.left - origin_x) as f32,
+                                Y: -(rect.top - origin_y) as f32,
+                            });
+                        }
+                    }
+                }
+        }
+        return LRESULT(0);
     }
 
     if protect_win_d {
@@ -1177,7 +1139,6 @@ unsafe fn upload_snapshot_to_surface(rt: &mut CompRuntime, snap: &DesktopSnapsho
     rt.snap_origin_y = snap.origin_y;
     rt.snap_w = snap.width;
     rt.snap_h = snap.height;
-    rt.last_refresh = Instant::now();
     Ok(())
 }
 
@@ -1243,15 +1204,10 @@ fn ensure_comp_runtime() -> Result<(Compositor, CompositionDrawingSurface, i32, 
             let comp_interop: ICompositorInterop = compositor.cast()?;
             let graphics_device: CompositionGraphicsDevice =
                 comp_interop.CreateGraphicsDevice(&d2d_device)?;
-            let initial_snap = capture_desktop_wallpaper_bgra();
-            let (init_w, init_h, init_ox, init_oy) = match &initial_snap {
-                Some(s) => (s.width, s.height, s.origin_x, s.origin_y),
-                None => (1, 1, 0, 0),
-            };
             let desktop_surface = graphics_device.CreateDrawingSurface(
                 WinSize {
-                    Width: init_w as f32,
-                    Height: init_h as f32,
+                    Width: 1.0,
+                    Height: 1.0,
                 },
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
                 DirectXAlphaMode::Premultiplied,
@@ -1266,22 +1222,18 @@ fn ensure_comp_runtime() -> Result<(Compositor, CompositionDrawingSurface, i32, 
             };
             let _ = RegisterClassW(&cls);
 
-            let mut rt = CompRuntime {
+            let rt = CompRuntime {
                 _dq: dq,
                 compositor: compositor.clone(),
                 _d3d_device: d3d_device,
                 _d2d_device: d2d_device,
                 _graphics_device: graphics_device,
                 desktop_surface: desktop_surface.clone(),
-                snap_origin_x: init_ox,
-                snap_origin_y: init_oy,
-                snap_w: init_w,
-                snap_h: init_h,
-                last_refresh: Instant::now() - Duration::from_secs(10),
+                snap_origin_x: 0,
+                snap_origin_y: 0,
+                snap_w: 1,
+                snap_h: 1,
             };
-            if let Some(snap) = &initial_snap {
-                let _ = upload_snapshot_to_surface(&mut rt, snap);
-            }
             let out = (compositor, desktop_surface, rt.snap_origin_x, rt.snap_origin_y);
             *opt = Some(rt);
             Ok(out)
@@ -1289,129 +1241,50 @@ fn ensure_comp_runtime() -> Result<(Compositor, CompositionDrawingSurface, i32, 
     })
 }
 
-pub fn refresh_desktop_backdrop(force: bool) {
-    if MAIN_ALWAYS_ON_TOP.load(Ordering::Relaxed) && !force {
-        return;
-    }
-    let should_refresh = COMP_RUNTIME.with(|cell| {
-        cell.try_borrow().ok().is_some_and(|opt| {
-            opt.as_ref()
-                .is_some_and(|rt| force || rt.last_refresh.elapsed() >= Duration::from_millis(1500))
-        })
-    });
-    if !should_refresh {
-        return;
-    }
-    let Some(snap) = capture_desktop_wallpaper_bgra() else {
-        return;
-    };
-    let origin = COMP_RUNTIME.with(|cell| {
-        let Ok(mut opt) = cell.try_borrow_mut() else {
-            return None;
-        };
-        let rt = opt.as_mut()?;
-        unsafe {
-            let _ = upload_snapshot_to_surface(rt, &snap);
-        }
-        Some((rt.snap_origin_x, rt.snap_origin_y))
-    });
-    let Some((origin_x, origin_y)) = origin else {
-        return;
-    };
-    let hosts: Vec<(isize, CompositionSurfaceBrush)> = BACKDROP_HOSTS.with(|cell| {
+pub fn refresh_desktop_backdrop(_force: bool) {
+    live_capture::request_refresh();
+}
+
+unsafe fn sync_live_capture_state_ui_thread() {
+    let main_key = MAIN_HWND.load(Ordering::Relaxed);
+    let host_snapshot: Vec<(isize, u8)> = BACKDROP_HOSTS.with(|cell| {
         cell.try_borrow()
             .ok()
-            .map(|map| {
-                map.iter()
-                    .map(|(k, h)| (*k, h.surface_brush.clone()))
-                    .collect()
-            })
+            .map(|map| map.iter().map(|(&k, h)| (k, h.blur_pct)).collect())
             .unwrap_or_default()
     });
-    unsafe {
-        for (hwnd_key, brush) in hosts {
+
+    let mut rects: Vec<RECT> = Vec::new();
+    for (hwnd_key, blur_pct) in host_snapshot {
+        let hwnd = HWND(hwnd_key as *mut c_void);
+        if blur_pct > 0 && IsWindowVisible(hwnd).as_bool() {
             let mut rect = RECT::default();
-            if GetWindowRect(HWND(hwnd_key as *mut c_void), &mut rect).is_ok() {
-                let _ = brush.SetOffset(Vector2 {
-                    X: -(rect.left - origin_x) as f32,
-                    Y: -(rect.top - origin_y) as f32,
-                });
+            if GetWindowRect(hwnd, &mut rect).is_ok() {
+                rects.push(rect);
             }
         }
     }
-}
 
-pub const DWM_HOST_BACKDROP_BASE_SIGMA: f32 = 12.0;
+    let active = !rects.is_empty();
+    let target_rect = live_capture::compute_padded_bounds(&rects, live_capture::CAPTURE_PADDING_PX);
+    live_capture::update_capture_state(main_key, active, target_rect);
+}
 
 pub fn blur_pct_to_radius(blur_pct: u8) -> f32 {
     (blur_pct.min(100) as f32 / 100.0) * 30.0
 }
 
-pub fn blur_pct_to_dwm_extra_radius(blur_pct: u8) -> f32 {
-    let target = blur_pct_to_radius(blur_pct);
-    let sq = target * target - DWM_HOST_BACKDROP_BASE_SIGMA * DWM_HOST_BACKDROP_BASE_SIGMA;
-    if sq > 0.0 {
-        sq.sqrt()
-    } else {
-        0.0
-    }
-}
-
-fn effective_blur_radius(blur_pct: u8, use_live_host_backdrop: bool) -> f32 {
-    if use_live_host_backdrop {
-        blur_pct_to_dwm_extra_radius(blur_pct)
-    } else {
-        blur_pct_to_radius(blur_pct)
-    }
-}
-
 unsafe fn switch_all_backdrops_mode_ui_thread(use_live: bool) {
-    let changed: Vec<(isize, HWND, bool)> = BACKDROP_HOSTS.with(|cell| {
-        let Ok(mut map) = cell.try_borrow_mut() else {
-            return Vec::new();
-        };
-        let mut updates = Vec::new();
-        for (&hwnd_key, host) in map.iter_mut() {
-            let next_live = use_live && host.host_backdrop_brush.is_some();
-            if host.use_live_host_backdrop != next_live {
-                host.use_live_host_backdrop = next_live;
-                let src: Option<CompositionBrush> = if next_live {
-                    host.host_backdrop_brush.clone()
-                } else {
-                    host.surface_brush.cast().ok()
-                };
-                if let Some(src_brush) = src {
-                    let _ = host
-                        .effect_brush
-                        .SetSourceParameter(h!("Backdrop"), &src_brush);
-                }
-                let radius = effective_blur_radius(host.blur_pct, next_live);
-                let _ = host
-                    .effect_brush
-                    .Properties()
-                    .and_then(|p| p.InsertScalar(h!("Blur.BlurAmount"), radius));
-                updates.push((hwnd_key, host.backdrop_hwnd, next_live));
-            }
-        }
-        updates
+    let host_keys: Vec<isize> = BACKDROP_HOSTS.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .map(|map| map.keys().copied().collect())
+            .unwrap_or_default()
     });
-
-    for (_hwnd_key, backdrop_hwnd, next_live) in &changed {
-        let flag: i32 = if *next_live { 1 } else { 0 };
-        let _ = WinDwmSetWindowAttribute(
-            *backdrop_hwnd,
-            DWMWINDOWATTRIBUTE(17), // DWMWA_USE_HOSTBACKDROPBRUSH
-            &flag as *const i32 as *const c_void,
-            4,
-        );
-    }
-
-    if !use_live && !changed.is_empty() {
-        refresh_desktop_backdrop(false);
-    }
-    for (hwnd_key, _, _) in changed {
+    for hwnd_key in host_keys {
         sync_backdrop_for_hwnd(hwnd_key, false);
     }
+    refresh_desktop_backdrop(false);
     let main_key = MAIN_HWND.load(Ordering::Relaxed);
     let undo_key = UNDO_HWND.load(Ordering::Relaxed);
     if main_key != 0 && undo_key != 0 {
@@ -1581,18 +1454,6 @@ pub fn verify_gaussian_blur_brush_runtime() -> Result<()> {
             return Err(Error::from(E_INVALIDARG));
         }
     }
-    let host_backdrop: CompositionBrush = compositor.CreateHostBackdropBrush()?.cast()?;
-    brush.SetSourceParameter(h!("Backdrop"), &host_backdrop)?;
-    for pct in [0u8, 30u8, 60u8, 100u8] {
-        let expected = blur_pct_to_dwm_extra_radius(pct);
-        props.InsertScalar(h!("Blur.BlurAmount"), expected)?;
-        let mut read_back = -1.0f32;
-        let _ = props.TryGetScalar(h!("Blur.BlurAmount"), &mut read_back)?;
-        if (read_back - expected).abs() > 0.01 {
-            return Err(Error::from(E_INVALIDARG));
-        }
-    }
-    brush.SetSourceParameter(h!("Backdrop"), &src_brush)?;
     Ok(())
 }
 
@@ -1625,6 +1486,7 @@ unsafe fn sync_backdrop_for_hwnd(hwnd_key: isize, force_hide: bool) {
                 }
             });
         }
+        sync_live_capture_state_ui_thread();
         return;
     }
 
@@ -1678,6 +1540,7 @@ unsafe fn sync_backdrop_for_hwnd(hwnd_key: isize, force_hide: bool) {
             }
         }
     });
+    sync_live_capture_state_ui_thread();
 }
 
 fn apply_gaussian_backdrop(hwnd_key: isize, blur_pct: u8, initial_alpha: f32) -> bool {
@@ -1744,21 +1607,7 @@ fn apply_gaussian_backdrop(hwnd_key: isize, blur_pct: u8, initial_alpha: f32) ->
                     &border_none as *const u32 as *const c_void,
                     4,
                 );
-
-                let host_backdrop_brush: Option<CompositionBrush> = compositor
-                    .CreateHostBackdropBrush()
-                    .ok()
-                    .and_then(|b| b.cast().ok());
-                let want_live = MAIN_ALWAYS_ON_TOP.load(Ordering::Relaxed);
-                let use_live = want_live && host_backdrop_brush.is_some();
-
-                let use_host_backdrop: i32 = if use_live { 1 } else { 0 };
-                let _ = WinDwmSetWindowAttribute(
-                    backdrop_hwnd,
-                    DWMWINDOWATTRIBUTE(17), // DWMWA_USE_HOSTBACKDROPBRUSH
-                    &use_host_backdrop as *const i32 as *const c_void,
-                    4,
-                );
+                live_capture::apply_capture_exclusion(backdrop_hwnd);
 
                 let interop: ICompositorDesktopInterop = compositor.cast()?;
                 let target: DesktopWindowTarget =
@@ -1772,14 +1621,8 @@ fn apply_gaussian_backdrop(hwnd_key: isize, blur_pct: u8, initial_alpha: f32) ->
                     X: -(rect.left - origin_x) as f32,
                     Y: -(rect.top - origin_y) as f32,
                 });
-                let initial_source: CompositionBrush = if use_live {
-                    host_backdrop_brush
-                        .clone()
-                        .unwrap_or_else(|| surface_brush.cast().expect("surface brush cast"))
-                } else {
-                    surface_brush.cast()?
-                };
-                let initial_radius = effective_blur_radius(blur_pct, use_live);
+                let initial_source: CompositionBrush = surface_brush.cast()?;
+                let initial_radius = blur_pct_to_radius(blur_pct);
                 let effect_brush =
                     create_gaussian_blur_brush(&compositor, &initial_source, initial_radius)?;
                 let visual = compositor.CreateSpriteVisual()?;
@@ -1797,8 +1640,6 @@ fn apply_gaussian_backdrop(hwnd_key: isize, blur_pct: u8, initial_alpha: f32) ->
                     visual,
                     effect_brush,
                     surface_brush,
-                    host_backdrop_brush,
-                    use_live_host_backdrop: use_live,
                     blur_pct,
                     popup_alpha: clamped_alpha,
                     visible_now: false,
@@ -1834,7 +1675,7 @@ fn apply_gaussian_backdrop(hwnd_key: isize, blur_pct: u8, initial_alpha: f32) ->
         let changed = host.blur_pct != blur_pct;
         host.blur_pct = blur_pct;
         if changed {
-            let radius = effective_blur_radius(blur_pct, host.use_live_host_backdrop);
+            let radius = blur_pct_to_radius(blur_pct);
             let _ = host
                 .effect_brush
                 .Properties()
@@ -1847,6 +1688,10 @@ fn apply_gaussian_backdrop(hwnd_key: isize, blur_pct: u8, initial_alpha: f32) ->
     if need_sync {
         unsafe {
             sync_backdrop_for_hwnd(hwnd_key, false);
+        }
+    } else {
+        unsafe {
+            sync_live_capture_state_ui_thread();
         }
     }
     true
@@ -1880,22 +1725,25 @@ pub fn sync_popup_anim(hwnd_key: isize, logical_x: f32, logical_y: f32, alpha: f
             0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
         );
-        let (origin_x, origin_y) = COMP_RUNTIME.with(|cell| {
-            cell.try_borrow()
-                .ok()
-                .and_then(|opt| opt.as_ref().map(|rt| (rt.snap_origin_x, rt.snap_origin_y)))
-                .unwrap_or((0, 0))
-        });
-        let brush = BACKDROP_HOSTS.with(|cell| {
-            cell.try_borrow()
-                .ok()
-                .and_then(|map| map.get(&hwnd_key).map(|h| h.surface_brush.clone()))
-        });
-        if let Some(b) = brush {
-            let _ = b.SetOffset(Vector2 {
-                X: -(px_x - origin_x) as f32,
-                Y: -(px_y - origin_y) as f32,
+        {
+            let (origin_x, origin_y) = COMP_RUNTIME.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|opt| opt.as_ref().map(|rt| (rt.snap_origin_x, rt.snap_origin_y)))
+                    .unwrap_or((0, 0))
             });
+            let brush = BACKDROP_HOSTS.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|map| map.get(&hwnd_key).map(|h| h.surface_brush.clone()))
+            });
+            if let Some(b) = brush {
+                let _ = b.SetOffset(Vector2 {
+                    X: -(px_x - origin_x) as f32,
+                    Y: -(px_y - origin_y) as f32,
+                });
+            }
+            sync_live_capture_state_ui_thread();
         }
     }
     set_backdrop_alpha(hwnd_key, alpha);
@@ -1915,6 +1763,9 @@ pub fn destroy_backdrop_for_hwnd(hwnd_key: isize) {
             let _ = ShowWindow(host.backdrop_hwnd, SW_HIDE);
             let _ = DestroyWindow(host.backdrop_hwnd);
         }
+    }
+    unsafe {
+        sync_live_capture_state_ui_thread();
     }
 }
 
@@ -2095,15 +1946,103 @@ pub fn clamp_popup_pos(hwnd: Option<isize>, x: f32, y: f32, w: f32, h: f32) -> (
         let dpi = GetDpiForWindow(hwnd);
         let scale = if dpi >= 96 { dpi as f32 / 96.0 } else { 1.0 };
         let min_x = mi.rc_work.left as f32 / scale + 6.0;
-        let min_y = mi.rc_work.top as f32 / scale + 6.0;
+        let min_y = mi.rc_work.top as f32 / scale;
         let max_x = (mi.rc_work.right as f32 / scale - w - 6.0).max(min_x);
         let max_y = (mi.rc_work.bottom as f32 / scale - h - 6.0).max(min_y);
         (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
     }
 }
 
+pub fn get_cursor_monitor_work_area(fallback_hwnd: Option<isize>) -> (f32, f32, f32, f32) {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return get_monitor_work_area(fallback_hwnd);
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn MonitorFromPoint(pt: POINT, dw_flags: u32) -> isize;
+        }
+        const MONITOR_DEFAULTTONEAREST: u32 = 2;
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if mon == 0 {
+            return get_monitor_work_area(fallback_hwnd);
+        }
+        let mut mi = MonitorInfo {
+            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+            rc_monitor: WinRect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            rc_work: WinRect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            dw_flags: 0,
+        };
+        if GetMonitorInfoW(mon, &mut mi) == 0 {
+            return get_monitor_work_area(fallback_hwnd);
+        }
+        let dpi = fallback_hwnd
+            .map(|h| GetDpiForWindow(h))
+            .unwrap_or(96);
+        let scale = if dpi >= 96 { dpi as f32 / 96.0 } else { 1.0 };
+        (
+            mi.rc_work.left as f32 / scale,
+            mi.rc_work.top as f32 / scale,
+            mi.rc_work.right as f32 / scale,
+            mi.rc_work.bottom as f32 / scale,
+        )
+    }
+}
+
+pub fn force_foreground_window(hwnd: isize) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{BringWindowToTop, SetForegroundWindow};
+
+    unsafe {
+        let target = HWND(hwnd as *mut c_void);
+        if SetForegroundWindow(target).as_bool() {
+            return;
+        }
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            let _ = BringWindowToTop(target);
+            let _ = SetForegroundWindow(target);
+            return;
+        }
+        let mut fg_pid = 0u32;
+        let fg_tid = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        let cur_tid = GetCurrentThreadId();
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(fg_tid, cur_tid, true).as_bool();
+        let _ = BringWindowToTop(target);
+        let _ = SetForegroundWindow(target);
+        if attached {
+            let _ = AttachThreadInput(fg_tid, cur_tid, false);
+        }
+    }
+}
+
 pub fn apply_acrylic(hwnd: isize, blur_opacity: u8) {
     apply_acrylic_with_alpha(hwnd, blur_opacity, 1.0);
+}
+
+pub fn update_all_blur_opacity(blur_opacity: u8) {
+    let exclude = UNDO_HWND.load(Ordering::Relaxed);
+    let keys: Vec<isize> = BACKDROP_HOSTS.with(|m| {
+        m.borrow()
+            .keys()
+            .copied()
+            .filter(|&k| k != exclude)
+            .collect()
+    });
+    for k in keys {
+        let _ = apply_gaussian_backdrop(k, blur_opacity, 1.0);
+    }
 }
 
 pub fn apply_acrylic_with_alpha(hwnd: isize, blur_opacity: u8, initial_alpha: f32) {
@@ -2146,12 +2085,12 @@ pub fn apply_acrylic_with_alpha(hwnd: isize, blur_opacity: u8, initial_alpha: f3
             std::mem::size_of::<i32>() as u32,
         );
 
-        // Attempt true variable Gaussian blur via WinRT HostBackdropBrush + D2D1GaussianBlur
+        // Attempt true variable Gaussian blur via DXGI Desktop Duplication + D2D1GaussianBlur
         // on a synchronized backdrop HWND directly behind `hwnd` (zero dark tint).
         let gaussian_ok = apply_gaussian_backdrop(hwnd, blur_opacity, initial_alpha);
 
         // Keep `hwnd` itself completely clear (no built-in DWM acrylic tint/darkening),
-        // or fall back to untinted ACCENT_ENABLE_BLURBEHIND if HostBackdropBrush is unavailable.
+        // or fall back to untinted ACCENT_ENABLE_BLURBEHIND if Gaussian backdrop is unavailable.
         let mut applied_accent = false;
         let user32 = GetModuleHandleA(c"user32.dll".as_ptr());
         if user32 != 0 {

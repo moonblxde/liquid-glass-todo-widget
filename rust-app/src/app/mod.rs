@@ -20,6 +20,7 @@ use crate::styles;
 use crate::updater::{UpdateCheckResult, UpdateState};
 use crate::widgets::*;
 use crate::win32::glass as win32_glass;
+use crate::win32::hotkey::{hotkey_event_stream, HotkeyManager};
 use crate::win32::tray::{tray_event_stream, TrayState};
 
 pub(crate) struct App {
@@ -61,6 +62,8 @@ pub(crate) struct App {
     pub(crate) editing_folder_id: Option<String>,
     pub(crate) editing_folder_name: String,
     pub(crate) clear_btn_hovered: bool,
+    pub(crate) clear_btn_hover_since: Option<Instant>,
+    pub(crate) clear_tooltip_anim: f32,
     pub(crate) input_target_folder_id: Option<String>,
     pub(crate) folder_window_id: Option<window::Id>,
     pub(crate) open_folder_id: Option<String>,
@@ -94,8 +97,27 @@ pub(crate) struct App {
     pub(crate) inline_picker_scroll: SmoothScrollState,
     pub(crate) popup_anims: HashMap<window::Id, PopupAnimState>,
     pub(crate) popup_hwnds: HashMap<window::Id, isize>,
+    pub(crate) blur_dirty_commit: bool,
+    pub(crate) blur_last_commit: Option<Instant>,
+    pub(crate) settings_dirty: bool,
     pub(crate) update_state: UpdateState,
     pub(crate) update_progress: Arc<AtomicU8>,
+    pub(crate) progress_anim: f32,
+    pub(crate) settings_subpage: SettingsSubpage,
+    pub(crate) recording_hotkey: Option<HotkeyAction>,
+    pub(crate) hotkey_info_hovered: Option<HotkeyAction>,
+    pub(crate) hotkey_info_hover_since: Option<Instant>,
+    pub(crate) hotkey_info_anim: f32,
+    pub(crate) hotkeys_scroll: SmoothScrollState,
+    pub(crate) hotkey_error: Option<String>,
+    pub(crate) hotkey_manager: Option<HotkeyManager>,
+    pub(crate) quick_add_window_id: Option<window::Id>,
+    pub(crate) quick_add_closed_at: Option<Instant>,
+    pub(crate) quick_add_content: text_editor::Content,
+    pub(crate) quick_add_scroll: SmoothScrollState,
+    pub(crate) quick_add_target_folder_id: Option<String>,
+    pub(crate) quick_add_origin: Point,
+    pub(crate) inline_picker_anchor: InlinePickerAnchor,
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +217,20 @@ pub(crate) enum Message {
     StartUpdateInstall,
     PollUpdateProgress,
     UpdateDownloadFinished(Result<PathBuf, String>),
+    GlobalHotkeyTriggered(HotkeyAction),
+    HotkeyRegisterStatus(HotkeyAction, bool),
+    OpenHotkeysSettings,
+    CloseHotkeysSettings,
+    StartRecordingHotkey(HotkeyAction),
+    HotkeyKeyCaptured(keyboard::Key, keyboard::key::Physical, keyboard::Modifiers),
+    HotkeyInfoHover(Option<HotkeyAction>),
+    HotkeysWheel(f32, f32),
+    HotkeysScrolled(scrollable::Viewport),
+    QuickAddEditorAction(text_editor::Action),
+    QuickAddWheel(f32, f32),
+    QuickAddScrolled(scrollable::Viewport),
+    QuickAddSubmit,
+    ToggleQuickAddProjectPicker,
 }
 
 
@@ -213,8 +249,16 @@ impl App {
         let saved_bounds = load_bounds();
         let bounds = saved_bounds.clone().unwrap_or_default();
         let settings = load_settings();
+        sync_autostart_path_if_enabled();
         let autostart_enabled = is_autostart_enabled();
         let always_on_top = settings.always_on_top;
+        let initial_progress = if tasks.is_empty() {
+            0.0
+        } else {
+            let done = tasks.iter().filter(|t| t.completed).count();
+            done as f32 / tasks.len() as f32
+        };
+        let hotkey_manager = Some(HotkeyManager::start(settings.quick_add_hotkey));
 
         let initial_position = saved_bounds
             .as_ref()
@@ -284,6 +328,8 @@ impl App {
             editing_folder_id: None,
             editing_folder_name: String::new(),
             clear_btn_hovered: false,
+            clear_btn_hover_since: None,
+            clear_tooltip_anim: 0.0,
             input_target_folder_id: None,
             folder_window_id: None,
             open_folder_id: None,
@@ -317,8 +363,27 @@ impl App {
             inline_picker_scroll: SmoothScrollState::default(),
             popup_anims: HashMap::new(),
             popup_hwnds: HashMap::new(),
+            blur_dirty_commit: false,
+            blur_last_commit: None,
+            settings_dirty: false,
             update_state: UpdateState::Idle,
             update_progress: Arc::new(AtomicU8::new(0)),
+            progress_anim: initial_progress,
+            settings_subpage: SettingsSubpage::Main,
+            recording_hotkey: None,
+            hotkey_info_hovered: None,
+            hotkey_info_hover_since: None,
+            hotkey_info_anim: 0.0,
+            hotkeys_scroll: SmoothScrollState::default(),
+            hotkey_error: None,
+            hotkey_manager,
+            quick_add_window_id: None,
+            quick_add_closed_at: None,
+            quick_add_content: text_editor::Content::new(),
+            quick_add_scroll: SmoothScrollState::default(),
+            quick_add_target_folder_id: None,
+            quick_add_origin: Point::new(0.0, 0.0),
+            inline_picker_anchor: InlinePickerAnchor::Main,
         };
 
         let delayed_check = Task::perform(
@@ -372,9 +437,179 @@ impl App {
         } else {
             left_candidate
         };
-        let raw_y = self.bounds.y + 4.0;
+        let raw_y = self.bounds.y;
         let (px, py) = win32_glass::clamp_popup_pos(self.main_hwnd, raw_x, raw_y, width, height);
         (Point::new(px, py), on_right)
+    }
+
+    pub(crate) fn progress_target_ratio(&self) -> f32 {
+        let mut total = 0usize;
+        let mut completed = 0usize;
+        for t in &self.tasks {
+            if self.task_anims.get(&t.id).is_some_and(|a| a.removing) {
+                continue;
+            }
+            total += 1;
+            if t.completed {
+                completed += 1;
+            }
+        }
+        if total == 0 {
+            0.0
+        } else {
+            (completed as f32 / total as f32).clamp(0.0, 1.0)
+        }
+    }
+
+    pub(crate) fn ensure_editor_cursor_visible(
+        content: &text_editor::Content,
+        scroll: &mut SmoothScrollState,
+        scroll_id: &'static str,
+        avail_w: f32,
+        font_size: f32,
+        line_height_px: f32,
+        top_padding: f32,
+        fallback_viewport_h: f32,
+    ) -> Task<Message> {
+        let visible_h = if scroll.viewport_height > 4.0 {
+            scroll.viewport_height
+        } else {
+            fallback_viewport_h
+        };
+        if visible_h <= 4.0 {
+            return Task::none();
+        }
+        let (cur_top, cur_bot) = measure_cursor_y_range(
+            content,
+            avail_w,
+            font_size,
+            line_height_px,
+            NUNITO_SEMIBOLD,
+            top_padding,
+        );
+        let max_y = scroll.max_y.max(0.0);
+        let mut target = if cur_top < scroll.current_y {
+            cur_top.max(0.0)
+        } else if cur_bot > scroll.current_y + visible_h {
+            (cur_bot - visible_h).max(0.0)
+        } else {
+            return Task::none();
+        };
+        if max_y > 0.0 {
+            target = target.min(max_y);
+        }
+        scroll.current_y = target;
+        scroll.target_y = target;
+        scroll.velocity_y = 0.0;
+        scroll.animating = false;
+        operation::scroll_to(
+            WidgetId::new(scroll_id),
+            scrollable::AbsoluteOffset { x: 0.0, y: target },
+        )
+    }
+
+    pub(crate) fn quick_add_input_box_height(&self) -> f32 {
+        let input_lh = iced::widget::text::LineHeight::Absolute(iced::Pixels(18.0));
+        let avail_w = (QUICK_ADD_WIDTH - 24.0 - 38.0 - 26.0).max(80.0);
+        let text_h = measure_wrapped_text_height_lh(
+            &self.quick_add_content.text(),
+            avail_w,
+            13.5,
+            input_lh,
+            NUNITO_SEMIBOLD,
+        );
+        inline_input_box_height(text_h)
+    }
+
+    pub(crate) fn menu_target_height(&self) -> f32 {
+        match self.settings_subpage {
+            SettingsSubpage::Main => MENU_HEIGHT,
+            SettingsSubpage::Hotkeys => {
+                compute_hotkeys_menu_height(1, self.hotkey_error.is_some())
+            }
+        }
+    }
+
+    pub(crate) fn resize_menu_window(&self) -> Task<Message> {
+        if let Some(menu_id) = self.menu_window_id {
+            window::resize(menu_id, Size::new(MENU_WIDTH, self.menu_target_height()))
+        } else {
+            Task::none()
+        }
+    }
+
+    pub(crate) fn open_quick_add_window(&mut self) -> Task<Message> {
+        if self.quick_add_window_id.is_some() {
+            return self.close_quick_add_window();
+        }
+        if self
+            .quick_add_closed_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(180))
+        {
+            return Task::none();
+        }
+        let close_inline_picker = if self.inline_picker_anchor == InlinePickerAnchor::QuickAdd {
+            self.close_inline_picker()
+        } else {
+            Task::none()
+        };
+        let (min_x, min_y, max_x, max_y) = win32_glass::get_cursor_monitor_work_area(self.main_hwnd);
+        let w = QUICK_ADD_WIDTH;
+        let h = compute_quick_add_window_height(&self.quick_add_content.text());
+        let x = (min_x + ((max_x - min_x) - w) * 0.5).round();
+        let y = (min_y + (max_y - min_y) * 0.24).round();
+        let slide_dy = -8.0;
+        let (win_id, open_task) = window::open(window::Settings {
+            size: Size::new(w, h),
+            position: window::Position::Specific(Point::new(x, y + slide_dy)),
+            visible: false,
+            decorations: false,
+            transparent: true,
+            resizable: false,
+            level: window::Level::AlwaysOnTop,
+            exit_on_close_request: false,
+            platform_specific: window::settings::PlatformSpecific {
+                skip_taskbar: true,
+                undecorated_shadow: false,
+                corner_preference: window::settings::platform::CornerPreference::Round,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        self.quick_add_window_id = Some(win_id);
+        self.quick_add_origin = Point::new(x, y);
+        self.quick_add_scroll.reset();
+        self.start_popup_anim(win_id, x, y, 0.0, slide_dy);
+        Task::batch([
+            close_inline_picker,
+            open_task.discard(),
+            window::gain_focus(win_id),
+            operation::focus(WidgetId::new(QUICK_ADD_INPUT_ID)),
+        ])
+    }
+
+    pub(crate) fn close_quick_add_window(&mut self) -> Task<Message> {
+        let close_picker = if self.inline_picker_anchor == InlinePickerAnchor::QuickAdd {
+            self.close_inline_picker()
+        } else {
+            Task::none()
+        };
+        self.quick_add_content = text_editor::Content::new();
+        self.quick_add_scroll.reset();
+        if let Some(id) = self.quick_add_window_id.take() {
+            self.quick_add_closed_at = Some(Instant::now());
+            return Task::batch([close_picker, window::close(id)]);
+        }
+        close_picker
+    }
+
+    pub(crate) fn resize_quick_add_window(&self) -> Task<Message> {
+        if let Some(win_id) = self.quick_add_window_id {
+            let h = compute_quick_add_window_height(&self.quick_add_content.text());
+            window::resize(win_id, Size::new(QUICK_ADD_WIDTH, h))
+        } else {
+            Task::none()
+        }
     }
 
     pub(crate) fn inline_input_current_box_height(&self) -> f32 {
@@ -391,12 +626,21 @@ impl App {
     }
 
     pub(crate) fn inline_picker_rect(&self) -> (Point, Size) {
-        let box_h = self.inline_input_current_box_height();
-        let raw_x = self.bounds.x + 16.0;
-        let raw_y = self.bounds.y + 12.0 + 28.0 + 4.0 + 4.0 + box_h + 4.0 + 24.0 + 4.0;
-        let w = (self.bounds.width - 28.0).clamp(200.0, 280.0);
+        let (raw_x, raw_y, w, avail_below) = if self.inline_picker_anchor == InlinePickerAnchor::QuickAdd {
+            let box_h = self.quick_add_input_box_height();
+            let x = self.quick_add_origin.x + 12.0;
+            let y = self.quick_add_origin.y + 12.0 + box_h + 6.0 + 24.0 + 4.0;
+            let width = (QUICK_ADD_WIDTH - 24.0).clamp(200.0, 280.0);
+            (x, y, width, 240.0)
+        } else {
+            let box_h = self.inline_input_current_box_height();
+            let x = self.bounds.x + 16.0;
+            let y = self.bounds.y + 12.0 + 28.0 + 4.0 + 4.0 + box_h + 4.0 + 24.0 + 4.0;
+            let width = (self.bounds.width - 28.0).clamp(200.0, 280.0);
+            let avail = (self.bounds.height - (y - self.bounds.y) - 12.0).clamp(136.0, 268.0);
+            (x, y, width, avail)
+        };
         let filtered_count = filter_folders_by_query(&self.folders, &self.inline_picker_search).len();
-        let avail_below = (self.bounds.height - (raw_y - self.bounds.y) - 12.0).clamp(136.0, 268.0);
         let h = compute_inline_picker_height(
             filtered_count,
             self.inline_picker_creating_new,
@@ -436,7 +680,25 @@ impl App {
         self.kick_animation();
     }
 
+    pub(crate) fn flush_dirty_settings(&mut self) {
+        if self.settings_dirty {
+            save_settings(&self.settings);
+            self.settings_dirty = false;
+        }
+    }
+
     pub(crate) fn close_menu(&mut self) -> Task<Message> {
+        self.flush_dirty_settings();
+        if self.recording_hotkey.take().is_some() {
+            if let Some(hm) = &self.hotkey_manager {
+                hm.resume();
+            }
+        }
+        self.settings_subpage = SettingsSubpage::Main;
+        self.hotkey_info_hovered = None;
+        self.hotkey_info_hover_since = None;
+        self.hotkey_info_anim = 0.0;
+        self.hotkeys_scroll.reset();
         if let Some(menu_id) = self.menu_window_id.take() {
             self.menu_closed_at = Some(Instant::now());
             return window::close(menu_id);
@@ -1218,6 +1480,27 @@ impl App {
         };
 
         let tray_events = Subscription::run(tray_event_stream);
+        let hotkey_events = Subscription::run(hotkey_event_stream);
+
+        let hotkey_record_events = if self.recording_hotkey.is_some() {
+            Some(iced::event::listen_with(|event, _status, _id| match event {
+                iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key,
+                    physical_key,
+                    modifiers,
+                    ..
+                }) if !matches!(
+                    key.as_ref(),
+                    keyboard::Key::Named(keyboard::key::Named::Escape)
+                ) =>
+                {
+                    Some(Message::HotkeyKeyCaptured(key, physical_key, modifiers))
+                }
+                _ => None,
+            }))
+        } else {
+            None
+        };
 
         let input_animating = (self.is_input_open && self.input_anim < 1.0)
             || (!self.is_input_open && self.input_anim > 0.0);
@@ -1249,26 +1532,41 @@ impl App {
             };
             (h - target).abs() > 0.001
         });
+        let progress_animating = (self.progress_anim - self.progress_target_ratio()).abs() > 0.0005;
+        let clear_tooltip_animating = (self.clear_btn_hovered && self.clear_tooltip_anim < 1.0)
+            || (!self.clear_btn_hovered && self.clear_tooltip_anim > 0.001);
+        let hotkey_info_animating = (self.hotkey_info_hovered.is_some()
+            && self.hotkey_info_anim < 1.0)
+            || (self.hotkey_info_hovered.is_none() && self.hotkey_info_anim > 0.001);
         let animating = input_animating
             || folder_input_animating
             || tasks_animating
             || folders_animating
+            || progress_animating
+            || clear_tooltip_animating
+            || hotkey_info_animating
             || self.undo_toast.is_some()
             || self.main_scroll.animating
             || self.detail_scroll.animating
             || self.input_scroll.animating
             || self.edit_scroll.animating
+            || self.quick_add_scroll.animating
             || self.folder_list_scroll.animating
             || self.folder_input_scroll.animating
             || self.folder_detail_scroll.animating
             || self.picker_scroll.animating
             || self.inline_picker_scroll.animating
+            || self.hotkeys_scroll.animating
             || self.pending_input_close
             || self.folder_pending_input_close
             || self.drag.is_some()
+            || self.blur_dirty_commit
             || self.popup_anims.values().any(|a| a.progress < 1.0);
 
-        let mut subs = vec![app_events, tray_events];
+        let mut subs = vec![app_events, tray_events, hotkey_events];
+        if let Some(he) = hotkey_record_events {
+            subs.push(he);
+        }
         if let Some(de) = drag_events {
             subs.push(de);
         }
@@ -1320,6 +1618,8 @@ impl App {
             String::from("Выбор проекта")
         } else if Some(id) == self.undo_window_id {
             String::from("Отмена")
+        } else if Some(id) == self.quick_add_window_id {
+            String::from("Быстрая задача")
         } else {
             String::from("Задачи")
         }
@@ -1357,6 +1657,9 @@ impl App {
         }
         if Some(id) == self.undo_window_id {
             return self.view_undo_window();
+        }
+        if Some(id) == self.quick_add_window_id {
+            return self.view_quick_add_window();
         }
         self.view_main_window()
     }

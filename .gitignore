@@ -2,7 +2,7 @@
 AGENTS.md
 
 # Build artifacts & local release binary (distributed via GitHub Releases)
-liquid-todo-widget.exe
+*.exe
 rust-app/target/
 **/*.rs.bk
 *.pdb

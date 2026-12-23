@@ -101,6 +101,7 @@ pub(crate) struct SmoothScrollState {
     pub(crate) target_y: f32,
     pub(crate) velocity_y: f32,
     pub(crate) max_y: f32,
+    pub(crate) viewport_height: f32,
     pub(crate) animating: bool,
 }
 
@@ -120,6 +121,7 @@ impl SmoothScrollState {
     }
 
     pub(crate) fn on_scrolled(&mut self, viewport: scrollable::Viewport) {
+        self.viewport_height = viewport.bounds().height;
         self.max_y = (viewport.content_bounds().height - viewport.bounds().height).max(0.0);
         let actual = viewport.absolute_offset().y;
         if !self.animating {
@@ -1440,6 +1442,296 @@ impl iced::advanced::Widget<Message, Theme, iced::Renderer> for EllipsisTextWidg
 impl<'a> From<EllipsisTextWidget> for Element<'a, Message> {
     fn from(w: EllipsisTextWidget) -> Self {
         Element::new(w)
+    }
+}
+
+pub(crate) struct AnimatedTooltip<'a, Message> {
+    content: Element<'a, Message>,
+    tooltip: Element<'a, Message>,
+    alpha: f32,
+    gap: f32,
+    padding: f32,
+    max_width: f32,
+    darkness: u8,
+}
+
+impl<'a, Message> AnimatedTooltip<'a, Message> {
+    pub(crate) fn new(
+        content: impl Into<Element<'a, Message>>,
+        tooltip: impl Into<Element<'a, Message>>,
+        alpha: f32,
+        darkness: u8,
+    ) -> Self {
+        Self {
+            content: content.into(),
+            tooltip: tooltip.into(),
+            alpha,
+            gap: 4.0,
+            padding: 6.0,
+            max_width: 220.0,
+            darkness,
+        }
+    }
+
+    pub(crate) fn gap(mut self, gap: f32) -> Self {
+        self.gap = gap;
+        self
+    }
+
+    pub(crate) fn padding(mut self, padding: f32) -> Self {
+        self.padding = padding;
+        self
+    }
+
+    pub(crate) fn max_width(mut self, max_width: f32) -> Self {
+        self.max_width = max_width;
+        self
+    }
+}
+
+impl<'a, Message> iced::advanced::Widget<Message, Theme, iced::Renderer>
+    for AnimatedTooltip<'a, Message>
+{
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        self.content.as_widget().tag()
+    }
+
+    fn state(&self) -> iced::advanced::widget::tree::State {
+        self.content.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<iced::advanced::widget::Tree> {
+        vec![
+            iced::advanced::widget::Tree::new(&self.content),
+            iced::advanced::widget::Tree::new(&self.tooltip),
+        ]
+    }
+
+    fn diff(&self, tree: &mut iced::advanced::widget::Tree) {
+        tree.diff_children(&[self.content.as_widget(), self.tooltip.as_widget()]);
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        renderer: &iced::Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        event: &iced::Event,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::advanced::mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        viewport: &iced::Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn draw(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::advanced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::advanced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+        renderer: &iced::Renderer,
+    ) -> iced::advanced::mouse::Interaction {
+        self.content
+            .as_widget()
+            .mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &iced::Rectangle,
+        translation: Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, Message, Theme, iced::Renderer>> {
+        if self.alpha <= 0.001 {
+            return self.content.as_widget_mut().overlay(
+                &mut tree.children[0],
+                layout,
+                renderer,
+                viewport,
+                translation,
+            );
+        }
+        let target_bounds = iced::Rectangle::new(
+            layout.bounds().position() + translation,
+            layout.bounds().size(),
+        );
+        Some(iced::advanced::overlay::Element::new(Box::new(
+            AnimatedTooltipOverlay {
+                tooltip: &mut self.tooltip,
+                tree: &mut tree.children[1],
+                target_bounds,
+                alpha: self.alpha.clamp(0.0, 1.0),
+                gap: self.gap,
+                padding: self.padding,
+                max_width: self.max_width,
+                darkness: self.darkness,
+            },
+        )))
+    }
+}
+
+impl<'a, Message: 'a> From<AnimatedTooltip<'a, Message>> for Element<'a, Message> {
+    fn from(w: AnimatedTooltip<'a, Message>) -> Self {
+        Element::new(w)
+    }
+}
+
+struct AnimatedTooltipOverlay<'a, 'b, Message> {
+    tooltip: &'b mut Element<'a, Message>,
+    tree: &'b mut iced::advanced::widget::Tree,
+    target_bounds: iced::Rectangle,
+    alpha: f32,
+    gap: f32,
+    padding: f32,
+    max_width: f32,
+    darkness: u8,
+}
+
+impl<'a, 'b, Message> iced::advanced::Overlay<Message, Theme, iced::Renderer>
+    for AnimatedTooltipOverlay<'a, 'b, Message>
+{
+    fn layout(
+        &mut self,
+        renderer: &iced::Renderer,
+        bounds: Size,
+    ) -> iced::advanced::layout::Node {
+        let max_inner_w = (self.max_width - self.padding * 2.0)
+            .max(40.0)
+            .min((bounds.width - 12.0 - self.padding * 2.0).max(40.0));
+        let max_inner_h = (bounds.height - 12.0).max(20.0);
+        let text_limits =
+            iced::advanced::layout::Limits::new(Size::ZERO, Size::new(max_inner_w, max_inner_h));
+        let text_node = self
+            .tooltip
+            .as_widget_mut()
+            .layout(self.tree, renderer, &text_limits);
+
+        let box_w = text_node.size().width + self.padding * 2.0;
+        let box_h = text_node.size().height + self.padding * 2.0;
+
+        let center_x = self.target_bounds.x + self.target_bounds.width * 0.5;
+        let raw_x = center_x - box_w * 0.5;
+        let x = raw_x.clamp(6.0, (bounds.width - box_w - 6.0).max(6.0));
+
+        let below_y = self.target_bounds.y + self.target_bounds.height + self.gap;
+        let above_y = self.target_bounds.y - self.gap - box_h;
+        let slide = (1.0 - self.alpha) * 4.0;
+        let y = if below_y + box_h <= bounds.height - 4.0 {
+            below_y - slide
+        } else if above_y >= 4.0 {
+            above_y + slide
+        } else {
+            below_y.clamp(4.0, (bounds.height - box_h - 4.0).max(4.0)) - slide
+        };
+
+        iced::advanced::layout::Node::with_children(
+            Size::new(box_w, box_h),
+            vec![text_node.move_to(Point::new(self.padding, self.padding))],
+        )
+        .move_to(Point::new(x.round(), y.round()))
+    }
+
+    fn draw(
+        &self,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::advanced::mouse::Cursor,
+    ) {
+        use iced::advanced::Renderer as _;
+
+        let bounds = layout.bounds();
+        let (bg_color, border_color) = styles::glass_tooltip_colors(self.darkness, self.alpha);
+        renderer.fill_quad(
+            iced::advanced::renderer::Quad {
+                bounds,
+                border: iced::Border {
+                    color: border_color,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..iced::advanced::renderer::Quad::default()
+            },
+            iced::Background::Color(bg_color),
+        );
+
+        if let Some(child_layout) = layout.children().next() {
+            self.tooltip.as_widget().draw(
+                self.tree,
+                renderer,
+                theme,
+                style,
+                child_layout,
+                cursor,
+                &bounds,
+            );
+        }
     }
 }
 
